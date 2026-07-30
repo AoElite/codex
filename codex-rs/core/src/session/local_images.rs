@@ -8,6 +8,9 @@ use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
 
+use crate::context::ContextualUserFragment;
+use crate::context::RemoteImageNotice;
+
 use super::turn_context::TurnContext;
 
 const MAX_REMOTE_IMAGES_PER_MESSAGE: usize = 8;
@@ -15,10 +18,10 @@ const MAX_REMOTE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
 // User images are represented in model context as 32px patches. Bound both each image and the
 // complete message so remote files cannot expand the context beyond the attachment budget.
-const MAX_REMOTE_IMAGE_CONTEXT_PATCHES: usize = 8_000;
-const MAX_REMOTE_IMAGE_PATCHES: usize = 1_000;
+const MAX_REMOTE_IMAGE_CONTEXT_PATCHES: usize = 768;
+const MAX_REMOTE_IMAGE_PATCHES: usize = 768;
 const MAX_REMOTE_IMAGE_DIMENSION: u32 = 1_024;
-const MAX_REMOTE_IMAGE_PATH_DISPLAY_CHARS: usize = 512;
+const MAX_REMOTE_IMAGE_PATH_DISPLAY_CHARS: usize = 128;
 
 #[derive(Clone, Copy)]
 enum ImageSourceEnvironment {
@@ -82,12 +85,9 @@ async fn materialize_local_images_from_file_system(
         }
         if remote_image_count >= MAX_REMOTE_IMAGES_PER_MESSAGE {
             if !attachment_limit_notice_emitted {
-                materialized.push(UserInput::Text {
-                    text: format!(
+                materialized.push(remote_image_notice(format!(
                         "Codex omitted additional local images: at most {MAX_REMOTE_IMAGES_PER_MESSAGE} remote images may be attached per message."
-                    ),
-                    text_elements: Vec::new(),
-                });
+                    )));
                 attachment_limit_notice_emitted = true;
             }
             continue;
@@ -104,44 +104,32 @@ async fn materialize_local_images_from_file_system(
             Ok(path_uri) => path_uri,
             Err(error) => {
                 tracing::debug!(%error, path = %api_path, "failed to resolve attached image path");
-                materialized.push(UserInput::Text {
-                    text: format!(
+                materialized.push(remote_image_notice(format!(
                         "Codex could not attach the local image at `{display_path}`: the path is invalid in the selected environment."
-                    ),
-                    text_elements: Vec::new(),
-                });
+                    )));
                 continue;
             }
         };
         match file_system.get_metadata(&path_uri, /*sandbox*/ None).await {
             Ok(metadata) => {
                 if !metadata.is_file {
-                    materialized.push(UserInput::Text {
-                        text: format!(
+                    materialized.push(remote_image_notice(format!(
                             "Codex could not attach the local image at `{display_path}`: the path is not a file."
-                        ),
-                        text_elements: Vec::new(),
-                    });
+                        )));
                     continue;
                 }
                 if metadata.size > MAX_REMOTE_IMAGE_BYTES {
-                    materialized.push(UserInput::Text {
-                        text: format!(
+                    materialized.push(remote_image_notice(format!(
                             "Codex omitted the local image at `{}`: file is {} bytes; the maximum remote image size is {MAX_REMOTE_IMAGE_BYTES} bytes.",
                             display_path,
                             metadata.size
-                        ),
-                        text_elements: Vec::new(),
-                    });
+                        )));
                     continue;
                 }
                 if remote_image_bytes.saturating_add(metadata.size) > MAX_REMOTE_IMAGE_TOTAL_BYTES {
-                    materialized.push(UserInput::Text {
-                        text: format!(
+                    materialized.push(remote_image_notice(format!(
                             "Codex omitted the local image at `{display_path}`: remote image attachments may total at most {MAX_REMOTE_IMAGE_TOTAL_BYTES} bytes per message."
-                        ),
-                        text_elements: Vec::new(),
-                    });
+                        )));
                     continue;
                 }
             }
@@ -161,12 +149,9 @@ async fn materialize_local_images_from_file_system(
             Ok(stream) => stream,
             Err(error) => {
                 tracing::debug!(%error, path = %path_uri, "failed to read attached image");
-                materialized.push(UserInput::Text {
-                    text: format!(
+                materialized.push(remote_image_notice(format!(
                         "Codex could not attach the local image at `{display_path}` from the selected environment."
-                    ),
-                    text_elements: Vec::new(),
-                });
+                    )));
                 continue;
             }
         };
@@ -195,31 +180,22 @@ async fn materialize_local_images_from_file_system(
             bytes.extend_from_slice(&chunk);
         }
         if exceeded_file_limit {
-            materialized.push(UserInput::Text {
-                text: format!(
+            materialized.push(remote_image_notice(format!(
                     "Codex omitted the local image at `{display_path}`: file exceeds the maximum remote image size of {MAX_REMOTE_IMAGE_BYTES} bytes."
-                ),
-                text_elements: Vec::new(),
-            });
+                )));
             continue;
         }
         if exceeded_total_limit {
-            materialized.push(UserInput::Text {
-                text: format!(
+            materialized.push(remote_image_notice(format!(
                     "Codex omitted the local image at `{display_path}`: remote image attachments may total at most {MAX_REMOTE_IMAGE_TOTAL_BYTES} bytes per message."
-                ),
-                text_elements: Vec::new(),
-            });
+                )));
             continue;
         }
         if let Some(error) = stream_error {
             tracing::debug!(%error, path = %path_uri, "failed while streaming attached image");
-            materialized.push(UserInput::Text {
-                text: format!(
+            materialized.push(remote_image_notice(format!(
                     "Codex could not attach the local image at `{display_path}` from the selected environment."
-                ),
-                text_elements: Vec::new(),
-            });
+                )));
             continue;
         }
         let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -238,23 +214,17 @@ async fn materialize_local_images_from_file_system(
             Ok(Ok(image)) => {
                 let encoded_bytes_len = u64::try_from(image.bytes.len()).unwrap_or(u64::MAX);
                 if encoded_bytes_len > MAX_REMOTE_IMAGE_BYTES {
-                    materialized.push(UserInput::Text {
-                        text: format!(
+                    materialized.push(remote_image_notice(format!(
                             "Codex omitted the local image at `{display_path}`: processed image exceeds the maximum remote image size of {MAX_REMOTE_IMAGE_BYTES} bytes."
-                        ),
-                        text_elements: Vec::new(),
-                    });
+                        )));
                     continue;
                 }
                 let next_remote_image_bytes =
                     remote_image_bytes_before_read.saturating_add(bytes_len.max(encoded_bytes_len));
                 if next_remote_image_bytes > MAX_REMOTE_IMAGE_TOTAL_BYTES {
-                    materialized.push(UserInput::Text {
-                        text: format!(
+                    materialized.push(remote_image_notice(format!(
                             "Codex omitted the local image at `{display_path}`: remote image attachments may total at most {MAX_REMOTE_IMAGE_TOTAL_BYTES} bytes per message."
-                        ),
-                        text_elements: Vec::new(),
-                    });
+                        )));
                     continue;
                 }
                 remote_image_bytes = next_remote_image_bytes;
@@ -266,12 +236,9 @@ async fn materialize_local_images_from_file_system(
                 if remote_image_patches.saturating_add(image_patches)
                     > MAX_REMOTE_IMAGE_CONTEXT_PATCHES
                 {
-                    materialized.push(UserInput::Text {
-                        text: format!(
+                    materialized.push(remote_image_notice(format!(
                             "Codex omitted the local image at `{display_path}`: remote image attachments may use at most {MAX_REMOTE_IMAGE_CONTEXT_PATCHES} context patches per message."
-                        ),
-                        text_elements: Vec::new(),
-                    });
+                        )));
                     continue;
                 }
                 remote_image_patches = remote_image_patches.saturating_add(image_patches);
@@ -293,21 +260,15 @@ async fn materialize_local_images_from_file_system(
             }
             Ok(Err(error)) => {
                 tracing::debug!(%error, path = %path_uri, "failed to process attached image");
-                materialized.push(UserInput::Text {
-                    text: format!(
+                materialized.push(remote_image_notice(format!(
                         "Codex could not attach the local image at `{display_path}`: the selected file is not a supported image."
-                    ),
-                    text_elements: Vec::new(),
-                });
+                    )));
             }
             Err(error) => {
                 tracing::warn!(%error, path = %path_uri, "attached image processing task failed");
-                materialized.push(UserInput::Text {
-                    text: format!(
+                materialized.push(remote_image_notice(format!(
                         "Codex could not attach the local image at `{display_path}` from the selected environment."
-                    ),
-                    text_elements: Vec::new(),
-                });
+                    )));
             }
         }
     }
@@ -317,10 +278,19 @@ async fn materialize_local_images_from_file_system(
 fn remote_image_display_path(path: &std::path::Path) -> String {
     // This text is sent to the model when an attachment cannot be materialized.
     let path = path.to_string_lossy();
-    let mut display_path = path
-        .chars()
-        .take(MAX_REMOTE_IMAGE_PATH_DISPLAY_CHARS)
-        .collect::<String>();
+    let mut display_path = String::new();
+    for ch in path.chars().take(MAX_REMOTE_IMAGE_PATH_DISPLAY_CHARS) {
+        match ch {
+            '&' => display_path.push_str("&amp;"),
+            '<' => display_path.push_str("&lt;"),
+            '>' => display_path.push_str("&gt;"),
+            '"' => display_path.push_str("&quot;"),
+            '\'' => display_path.push_str("&apos;"),
+            '`' => display_path.push_str("&#96;"),
+            ch if ch.is_control() => display_path.push('_'),
+            ch => display_path.push(ch),
+        }
+    }
     if path
         .chars()
         .nth(MAX_REMOTE_IMAGE_PATH_DISPLAY_CHARS)
@@ -328,5 +298,12 @@ fn remote_image_display_path(path: &std::path::Path) -> String {
     {
         display_path.push('…');
     }
-    display_path.replace('"', "'")
+    display_path
+}
+
+fn remote_image_notice(message: String) -> UserInput {
+    UserInput::Text {
+        text: RemoteImageNotice::new(message).render(),
+        text_elements: Vec::new(),
+    }
 }

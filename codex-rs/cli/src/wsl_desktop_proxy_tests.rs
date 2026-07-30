@@ -1,4 +1,3 @@
-use super::daemon_version_is_compatible;
 use super::implicit_wsl_desktop_daemon_socket;
 use codex_app_server::AppServerTransport;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -15,6 +14,7 @@ fn desktop_wsl_stdio_selects_the_native_daemon() {
 
     assert_eq!(
         implicit_wsl_desktop_daemon_socket(
+            true,
             &AppServerTransport::Stdio,
             Path::new("/mnt/c/Users/Alice/.codex"),
             Some(native_sqlite_home.as_path()),
@@ -24,13 +24,7 @@ fn desktop_wsl_stdio_selects_the_native_daemon() {
 }
 
 #[test]
-fn daemon_reuse_requires_the_current_app_server_version() {
-    assert!(daemon_version_is_compatible(env!("CARGO_PKG_VERSION")));
-    assert!(!daemon_version_is_compatible("0.0.0-stale"));
-}
-
-#[test]
-fn implicit_proxy_requires_default_stdio_with_a_split_wsl_home() {
+fn implicit_proxy_requires_a_desktop_request_and_split_wsl_home() {
     let native_user_home = Path::new("/home/alice");
     let native_sqlite_home = native_user_home.join(".codex/sqlite");
     let configured_codex_home = Path::new("/mnt/c/Users/Alice/.codex");
@@ -41,6 +35,7 @@ fn implicit_proxy_requires_default_stdio_with_a_split_wsl_home() {
 
     assert_eq!(
         implicit_wsl_desktop_daemon_socket(
+            true,
             &unix_socket,
             configured_codex_home,
             Some(native_sqlite_home.as_path()),
@@ -49,8 +44,18 @@ fn implicit_proxy_requires_default_stdio_with_a_split_wsl_home() {
     );
     assert_eq!(
         implicit_wsl_desktop_daemon_socket(
+            true,
             &AppServerTransport::Stdio,
             Path::new("/home/alice/.codex"),
+            Some(native_sqlite_home.as_path()),
+        ),
+        None,
+    );
+    assert_eq!(
+        implicit_wsl_desktop_daemon_socket(
+            false,
+            &AppServerTransport::Stdio,
+            configured_codex_home,
             Some(native_sqlite_home.as_path()),
         ),
         None,

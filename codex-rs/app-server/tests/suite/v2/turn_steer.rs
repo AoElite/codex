@@ -374,31 +374,47 @@ async fn turn_steer_materializes_an_image_from_the_selected_environment() -> Res
         .with_codex_home(codex_home.path())
         .build_initialized()
         .await?;
-    let shell_name = mcp.auto_env()?.environment().info().await?.shell.name;
-    let sleep_command = if shell_name.contains("powershell") || shell_name.contains("pwsh") {
+    let shell = mcp.auto_env()?.environment().info().await?.shell;
+    let release_uri = mcp.auto_env()?.selection().cwd.join("turn-steer-release")?;
+    let release_path = release_uri.inferred_native_path_string();
+    let wait_command = if shell.name.contains("powershell") || shell.name.contains("pwsh") {
+        let release_path = release_path.replace('\'', "''");
         vec![
-            "Start-Sleep".to_string(),
-            "-Seconds".to_string(),
-            "1".to_string(),
+            shell.path,
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            format!(
+                "while (!(Test-Path -LiteralPath '{release_path}')) {{ Start-Sleep -Milliseconds 20 }}"
+            ),
         ]
-    } else if shell_name.contains("cmd") {
+    } else if shell.name.contains("cmd") {
+        let release_path = release_path.replace('\'', "''");
         vec![
-            "ping".to_string(),
-            "-n".to_string(),
-            "2".to_string(),
-            "127.0.0.1".to_string(),
+            "powershell.exe".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            format!(
+                "while (!(Test-Path -LiteralPath '{release_path}')) {{ Start-Sleep -Milliseconds 20 }}"
+            ),
         ]
     } else {
-        vec!["sleep".to_string(), "1".to_string()]
+        let release_path = release_path.replace('\'', r#"'\''"#);
+        vec![
+            shell.path,
+            "-c".to_string(),
+            format!("while [ ! -e '{release_path}' ]; do sleep 0.02; done"),
+        ]
     };
     responses::mount_sse_sequence(
         &server,
         vec![
             create_shell_command_sse_response(
-                sleep_command,
+                wait_command,
                 /*workdir*/ None,
                 Some(10_000),
-                "call_sleep",
+                "call_wait_for_release",
             )?,
             app_test_support::create_final_assistant_message_sse_response("Done")?,
         ],
@@ -436,6 +452,15 @@ async fn turn_steer_materializes_an_image_from_the_selected_environment() -> Res
         mcp.read_stream_until_notification_message("turn/started"),
     )
     .await??;
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        loop {
+            let started: ItemStartedNotification = mcp.read_notification("item/started").await?;
+            if matches!(started.item, ThreadItem::CommandExecution { .. }) {
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
 
     let _: TurnSteerResponse = mcp
         .request(|request_id| ClientRequest::TurnSteer {
@@ -452,6 +477,11 @@ async fn turn_steer_materializes_an_image_from_the_selected_environment() -> Res
                 additional_context: None,
             },
         })
+        .await?;
+    mcp.auto_env()?
+        .environment()
+        .get_filesystem()
+        .write_file(&release_uri, Vec::new(), /*sandbox*/ None)
         .await?;
     timeout(
         DEFAULT_READ_TIMEOUT,

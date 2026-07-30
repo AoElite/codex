@@ -4118,9 +4118,11 @@ dependencies = [
  "anyhow",
  "codex-uds",
  "codex-utils-cargo-bin",
+ "futures",
  "pretty_assertions",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

@@ -1,45 +1,57 @@
 #![deny(clippy::print_stdout)]
 
-use std::io;
 use std::path::Path;
 
 use anyhow::Context;
 use codex_uds::UnixStream;
+use futures::SinkExt;
+use futures::StreamExt;
+use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+use tokio_tungstenite::tungstenite::Message;
 
 /// Connects to the Unix Domain Socket at `socket_path` and relays data between
-/// standard input/output and the socket.
+/// line-delimited standard input/output and the app-server WebSocket.
 pub async fn run(socket_path: &Path) -> anyhow::Result<()> {
     let stream = UnixStream::connect(socket_path)
         .await
         .with_context(|| format!("failed to connect to socket at {}", socket_path.display()))?;
-    let (mut socket_reader, mut socket_writer) = tokio::io::split(stream);
+    let (websocket, _response) = tokio_tungstenite::client_async("ws://localhost/", stream)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to upgrade socket at {} to WebSocket",
+                socket_path.display()
+            )
+        })?;
+    let (mut websocket_writer, mut websocket_reader) = websocket.split();
 
-    let copy_socket_to_stdout = async {
+    let copy_websocket_to_stdout = async {
         let mut stdout = tokio::io::stdout();
-        tokio::io::copy(&mut socket_reader, &mut stdout).await?;
-        stdout.flush().await?;
-        Ok(())
-    };
-    let copy_stdin_to_socket = async {
-        let mut stdin = tokio::io::stdin();
-        tokio::io::copy(&mut stdin, &mut socket_writer)
-            .await
-            .context("failed to copy data from stdin to socket")?;
-
-        // The peer can close immediately after sending its response; in that
-        // race, half-closing our write side can report NotConnected on some
-        // platforms.
-        if let Err(err) = socket_writer.shutdown().await
-            && err.kind() != io::ErrorKind::NotConnected
-        {
-            return Err(err).context("failed to shutdown socket writer");
+        while let Some(frame) = websocket_reader.next().await {
+            match frame? {
+                Message::Text(text) => {
+                    stdout.write_all(text.as_bytes()).await?;
+                    stdout.write_all(b"\n").await?;
+                    stdout.flush().await?;
+                }
+                Message::Close(_) => break,
+                Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+            }
         }
-
+        anyhow::Ok(())
+    };
+    let copy_stdin_to_websocket = async {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Some(line) = lines.next_line().await? {
+            websocket_writer.send(Message::Text(line.into())).await?;
+        }
+        websocket_writer.close().await?;
         anyhow::Ok(())
     };
 
-    tokio::try_join!(copy_stdin_to_socket, copy_socket_to_stdout)
+    tokio::try_join!(copy_stdin_to_websocket, copy_websocket_to_stdout)
         .context("failed to relay data between stdio and socket")?;
 
     Ok(())

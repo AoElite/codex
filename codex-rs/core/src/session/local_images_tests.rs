@@ -1,5 +1,6 @@
 use super::ImageSourceEnvironment;
 use super::materialize_local_images_from_file_system;
+use super::remote_image_notice;
 use crate::session::tests::make_session_and_context;
 use codex_exec_server::CopyOptions;
 use codex_exec_server::CreateDirectoryOptions;
@@ -11,6 +12,8 @@ use codex_exec_server::FileSystemSandboxContext;
 use codex_exec_server::LOCAL_FS;
 use codex_exec_server::ReadDirectoryEntry;
 use codex_exec_server::RemoveOptions;
+use codex_protocol::models::LocalImagePreparation;
+use codex_protocol::models::ResponseInputItem;
 use codex_protocol::user_input::UserInput;
 use codex_utils_path_uri::PathUri;
 use futures::stream;
@@ -201,13 +204,10 @@ async fn remote_image_materialization_bounds_reads_when_metadata_fails() {
 
     assert_eq!(
         actual,
-        vec![UserInput::Text {
-            text: format!(
-                "Codex omitted the local image at `{}`: file exceeds the maximum remote image size of 20971520 bytes.",
-                path.display()
-            ),
-            text_elements: Vec::new(),
-        }]
+        vec![remote_image_notice(format!(
+            "Codex omitted the local image at `{}`: file exceeds the maximum remote image size of 20971520 bytes.",
+            path.display()
+        ))]
     );
 }
 
@@ -260,10 +260,10 @@ async fn remote_image_materialization_caps_images_per_message() {
             },
         ]);
     }
-    expected.push(UserInput::Text {
-        text: "Codex omitted additional local images: at most 8 remote images may be attached per message.".to_string(),
-        text_elements: Vec::new(),
-    });
+    expected.push(remote_image_notice(
+        "Codex omitted additional local images: at most 8 remote images may be attached per message."
+            .to_string(),
+    ));
 
     assert_eq!(actual, expected);
 }
@@ -379,6 +379,136 @@ async fn remote_image_materialization_bounds_each_image_patch_budget() {
 }
 
 #[tokio::test]
+async fn remote_image_materialization_bounds_the_message_patch_budget() {
+    let image = image::ImageBuffer::from_pixel(1_025, 1_025, image::Rgb([0, 0, 0]));
+    let mut image_bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut image_bytes)
+        .write_image(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .expect("encode image");
+    let file_system = ImageFileSystem {
+        metadata: Ok(image_metadata(image_bytes.len())),
+        chunks: vec![image_bytes],
+    };
+
+    let actual = materialize_local_images_from_file_system(
+        (0..2)
+            .map(|index| UserInput::LocalImage {
+                path: std::path::PathBuf::from(format!("/workspace/large-{index}.png")),
+                detail: Some(codex_protocol::models::ImageDetail::Original),
+            })
+            .collect(),
+        &PathUri::parse("file:///workspace").expect("remote cwd"),
+        &file_system,
+        ImageSourceEnvironment::Remote,
+    )
+    .await;
+
+    let image_urls = actual
+        .iter()
+        .filter_map(|item| match item {
+            UserInput::Image { image_url, .. } => Some(image_url.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let total_patches = tokio::task::spawn_blocking(move || {
+        image_urls
+            .into_iter()
+            .map(|image_url| {
+                let image = codex_utils_image::load_data_url_for_prompt(
+                    &image_url,
+                    codex_utils_image::PromptImageMode::Original,
+                )
+                .expect("decode materialized image");
+                usize::try_from(
+                    image
+                        .width
+                        .div_ceil(codex_utils_image::PROMPT_IMAGE_PATCH_SIZE)
+                        * image
+                            .height
+                            .div_ceil(codex_utils_image::PROMPT_IMAGE_PATCH_SIZE),
+                )
+                .expect("patch count fits usize")
+            })
+            .sum::<usize>()
+    })
+    .await
+    .expect("join image decode");
+
+    assert!(
+        total_patches <= 900,
+        "one user message must stay below the manual context-review threshold"
+    );
+}
+
+#[tokio::test]
+async fn remote_image_materialization_marks_generated_notices_as_context() {
+    let file_system = ImageFileSystem {
+        metadata: Ok(image_metadata(20 * 1024 * 1024 + 1)),
+        chunks: vec![TINY_PNG_BYTES.to_vec()],
+    };
+
+    let actual = materialize_local_images_from_file_system(
+        vec![UserInput::LocalImage {
+            path: std::path::PathBuf::from("/workspace/oversized.png"),
+            detail: None,
+        }],
+        &PathUri::parse("file:///workspace").expect("remote cwd"),
+        &file_system,
+        ImageSourceEnvironment::Remote,
+    )
+    .await;
+    let ResponseInputItem::Message { content, .. } =
+        ResponseInputItem::from_user_input(actual, LocalImagePreparation::Defer)
+    else {
+        panic!("materialized input should be a user message");
+    };
+
+    assert_eq!(content.len(), 1);
+    assert!(
+        crate::context::is_contextual_user_fragment(&content[0]),
+        "generated attachment notice must be registered contextual input"
+    );
+}
+
+#[tokio::test]
+async fn remote_image_materialization_escapes_structural_path_characters() {
+    let file_system = ImageFileSystem {
+        metadata: Ok(image_metadata(TINY_PNG_BYTES.len())),
+        chunks: vec![TINY_PNG_BYTES.to_vec()],
+    };
+    let path = std::path::PathBuf::from("/workspace/a\nb\r<c>&\"'`\u{0001}.png");
+
+    let actual = materialize_local_images_from_file_system(
+        vec![UserInput::LocalImage { path, detail: None }],
+        &PathUri::parse("file:///workspace").expect("remote cwd"),
+        &file_system,
+        ImageSourceEnvironment::Remote,
+    )
+    .await;
+
+    assert_eq!(
+        actual.first(),
+        Some(&UserInput::Text {
+            text: "<image name=[Image #1] path=\"/workspace/a_b_&lt;c&gt;&amp;&quot;&apos;&#96;_.png\">"
+                .to_string(),
+            text_elements: Vec::new(),
+        })
+    );
+    assert!(
+        actual.iter().all(|item| match item {
+            UserInput::Text { text, .. } => !text.chars().any(char::is_control),
+            _ => true,
+        }),
+        "model-visible attachment metadata must not contain control characters"
+    );
+}
+
+#[tokio::test]
 async fn remote_image_materialization_rejects_oversized_files_before_encoding() {
     let (_session, turn_context) = make_session_and_context().await;
     let image_dir = tempfile::tempdir().expect("image dir");
@@ -415,13 +545,10 @@ async fn remote_image_materialization_rejects_oversized_files_before_encoding() 
     assert_eq!(actual.len(), 1);
     assert_eq!(
         actual,
-        vec![UserInput::Text {
-            text: format!(
-                "Codex omitted the local image at `{}`: file is 20971521 bytes; the maximum remote image size is 20971520 bytes.",
-                source_path.display()
-            ),
-            text_elements: Vec::new(),
-        }]
+        vec![remote_image_notice(format!(
+            "Codex omitted the local image at `{}`: file is 20971521 bytes; the maximum remote image size is 20971520 bytes.",
+            source_path.display()
+        ))]
     );
 }
 
@@ -462,12 +589,9 @@ async fn remote_image_materialization_caps_aggregate_bytes_per_message() {
     assert_eq!(actual.len(), 7);
     assert_eq!(
         actual.last(),
-        Some(&UserInput::Text {
-            text: format!(
-                "Codex omitted the local image at `{}`: remote image attachments may total at most 52428800 bytes per message.",
-                source_path.display()
-            ),
-            text_elements: Vec::new(),
-        })
+        Some(&remote_image_notice(format!(
+            "Codex omitted the local image at `{}`: remote image attachments may total at most 52428800 bytes per message.",
+            source_path.display()
+        )))
     );
 }

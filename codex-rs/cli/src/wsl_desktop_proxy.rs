@@ -12,11 +12,15 @@ use std::time::Duration;
 /// owned by the daemon next to that native state, so a second app-server can list the thread but
 /// cannot steer it.
 pub(crate) fn implicit_wsl_desktop_daemon_socket(
+    desktop_proxy_requested: bool,
     transport: &AppServerTransport,
     configured_codex_home: &Path,
     native_sqlite_home: Option<&Path>,
 ) -> Option<AbsolutePathBuf> {
-    if !matches!(transport, AppServerTransport::Stdio) || !is_windows_mount(configured_codex_home) {
+    if !desktop_proxy_requested
+        || !matches!(transport, AppServerTransport::Stdio)
+        || !is_windows_mount(configured_codex_home)
+    {
         return None;
     }
 
@@ -40,6 +44,7 @@ pub(crate) fn implicit_wsl_desktop_daemon_socket(
 }
 
 pub(crate) fn candidate_from_environment(
+    desktop_proxy_requested: bool,
     transport: &AppServerTransport,
 ) -> Option<AbsolutePathBuf> {
     if !codex_utils_path::is_wsl() {
@@ -48,6 +53,7 @@ pub(crate) fn candidate_from_environment(
     let configured_codex_home = codex_core::config::find_codex_home().ok()?;
     let native_sqlite_home = std::env::var_os(codex_state::SQLITE_HOME_ENV).map(PathBuf::from);
     implicit_wsl_desktop_daemon_socket(
+        desktop_proxy_requested,
         transport,
         configured_codex_home.as_path(),
         native_sqlite_home.as_deref(),
@@ -62,17 +68,13 @@ pub(crate) async fn socket_has_current_app_server(socket_path: &Path) -> bool {
             codex_app_server_daemon::probe_app_server_version(socket_path),
         )
         .await,
-        Ok(Ok(version)) if daemon_version_is_compatible(&version)
+        Ok(Ok(version)) if version == env!("CARGO_PKG_VERSION")
     )
 }
 
 #[cfg(not(unix))]
 pub(crate) async fn socket_has_current_app_server(_socket_path: &Path) -> bool {
     false
-}
-
-pub(crate) fn daemon_version_is_compatible(version: &str) -> bool {
-    version == env!("CARGO_PKG_VERSION")
 }
 
 fn is_windows_mount(path: &Path) -> bool {

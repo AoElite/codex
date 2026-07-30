@@ -541,6 +541,10 @@ struct AppServerCommand {
     #[arg(long = "remote-control", hide = true)]
     remote_control: bool,
 
+    /// Reuse the WSL-native daemon for a Windows Desktop stdio connection.
+    #[arg(long = "wsl-desktop-daemon-proxy", hide = true)]
+    wsl_desktop_daemon_proxy: bool,
+
     /// Controls whether analytics are enabled by default.
     ///
     /// Analytics are disabled by default for app-server. Users have to explicitly opt in
@@ -965,6 +969,7 @@ fn stage_str(stage: Stage) -> &'static str {
 }
 
 struct WslDesktopDaemonReuseInputs<'a> {
+    desktop_proxy_requested: bool,
     strict_config: bool,
     root_config_overrides: &'a CliConfigOverrides,
     code_mode_host: &'a codex_app_server::AppServerCodeModeHostArgs,
@@ -975,7 +980,8 @@ struct WslDesktopDaemonReuseInputs<'a> {
 }
 
 fn can_reuse_wsl_desktop_daemon(inputs: WslDesktopDaemonReuseInputs<'_>) -> bool {
-    !inputs.strict_config
+    inputs.desktop_proxy_requested
+        && !inputs.strict_config
         && inputs.root_config_overrides.raw_overrides.is_empty()
         && *inputs.code_mode_host == codex_app_server::AppServerCodeModeHostArgs::default()
         && *inputs.auth == codex_app_server::AppServerWebsocketAuthArgs::default()
@@ -1136,6 +1142,7 @@ async fn cli_main(
                 listen,
                 stdio,
                 remote_control,
+                wsl_desktop_daemon_proxy,
                 analytics_default_enabled,
                 auth,
             } = app_server_cli;
@@ -1155,6 +1162,7 @@ async fn cli_main(
                     };
                     let can_reuse_wsl_desktop_daemon =
                         can_reuse_wsl_desktop_daemon(WslDesktopDaemonReuseInputs {
+                            desktop_proxy_requested: wsl_desktop_daemon_proxy,
                             strict_config,
                             root_config_overrides: &root_config_overrides,
                             code_mode_host: &code_mode_host,
@@ -1165,8 +1173,10 @@ async fn cli_main(
                         });
                     // A reused daemon cannot adopt per-launch app-server configuration.
                     if can_reuse_wsl_desktop_daemon
-                        && let Some(socket_path) =
-                            wsl_desktop_proxy::candidate_from_environment(&transport)
+                        && let Some(socket_path) = wsl_desktop_proxy::candidate_from_environment(
+                            wsl_desktop_daemon_proxy,
+                            &transport,
+                        )
                         && wsl_desktop_proxy::socket_has_current_app_server(socket_path.as_path())
                             .await
                     {
@@ -3638,6 +3648,7 @@ mod tests {
             app_server_from_args(["codex", "app-server", "--analytics-default-enabled"].as_ref());
         assert!(app_server.analytics_default_enabled);
         assert!(!can_reuse_wsl_desktop_daemon(WslDesktopDaemonReuseInputs {
+            desktop_proxy_requested: true,
             strict_config: false,
             root_config_overrides: &CliConfigOverrides {
                 raw_overrides: Vec::new(),
