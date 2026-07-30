@@ -804,6 +804,18 @@ client_request_definitions! {
         serialization: fs_watch_id(params.watch_id),
         response: v2::FsUnwatchResponse,
     },
+    #[experimental("git/status")]
+    GitStatus => "git/status" {
+        params: v2::GitStatusParams,
+        serialization: None,
+        response: v2::GitStatusResponse,
+    },
+    #[experimental("git/clone")]
+    GitClone => "git/clone" {
+        params: v2::GitCloneParams,
+        serialization: None,
+        response: v2::GitCloneResponse,
+    },
     SkillsConfigWrite => "skills/config/write" {
         params: v2::SkillsConfigWriteParams,
         serialization: global("config"),
@@ -3889,6 +3901,37 @@ mod tests {
         };
         let reason = crate::experimental_api::ExperimentalApi::experimental_reason(&request);
         assert_eq!(reason, Some("mock/experimentalMethod"));
+    }
+
+    #[test]
+    fn git_project_methods_decode_and_are_marked_experimental() -> Result<()> {
+        let status_request: ClientRequest = serde_json::from_value(json!({
+            "method": "git/status",
+            "id": 1,
+            "params": {
+                "environmentId": "wsl",
+                "cwd": "/home/alice/project"
+            }
+        }))?;
+        assert_eq!(
+            crate::experimental_api::ExperimentalApi::experimental_reason(&status_request),
+            Some("git/status"),
+        );
+
+        let clone_request: ClientRequest = serde_json::from_value(json!({
+            "method": "git/clone",
+            "id": 1,
+            "params": {
+                "environmentId": "wsl",
+                "source": "openai/codex",
+                "destinationParent": "/home/alice/src"
+            }
+        }))?;
+        assert_eq!(
+            crate::experimental_api::ExperimentalApi::experimental_reason(&clone_request),
+            Some("git/clone"),
+        );
+        Ok(())
     }
 
     #[test]

@@ -3479,6 +3479,82 @@ fn marketplace_add_params_serialization_uses_optional_ref_name_and_sparse_paths(
 }
 
 #[test]
+fn git_status_protocol_round_trips_foreign_paths_and_counts() {
+    for (environment_id, cwd) in [
+        ("wsl", "/home/alice/project"),
+        ("windows", r"C:\Users\alice\project"),
+    ] {
+        let params = json!({
+            "environmentId": environment_id,
+            "cwd": cwd,
+        });
+        let round_trip = serde_json::from_value::<GitStatusParams>(params.clone())
+            .and_then(serde_json::to_value)
+            .expect("git status params should round trip");
+        assert_eq!(round_trip, params);
+    }
+
+    let response = json!({
+        "environmentId": "wsl",
+        "status": {
+            "branch": "feature/ui",
+            "headSha": "0123456789abcdef",
+            "upstream": "origin/feature/ui",
+            "ahead": 2,
+            "behind": 1,
+            "originUrl": "git@github.com:openai/codex.git",
+            "stagedFileCount": 3,
+            "unstagedFileCount": 4,
+            "untrackedFileCount": 2,
+            "conflictedFileCount": 1,
+        },
+    });
+    let round_trip = serde_json::from_value::<GitStatusResponse>(response.clone())
+        .and_then(serde_json::to_value)
+        .expect("git status response should round trip");
+    assert_eq!(round_trip, response);
+}
+
+#[test]
+fn git_clone_protocol_round_trips_foreign_paths() {
+    for (environment_id, destination_parent) in [
+        ("wsl", "/home/alice/src"),
+        ("windows", r"C:\Users\alice\src"),
+    ] {
+        let params = json!({
+            "environmentId": environment_id,
+            "source": "openai/codex",
+            "destinationParent": destination_parent,
+        });
+        let round_trip = serde_json::from_value::<GitCloneParams>(params.clone())
+            .and_then(serde_json::to_value)
+            .expect("git clone params should round trip");
+        assert_eq!(round_trip, params);
+    }
+
+    let response = json!({
+        "environmentId": "wsl",
+        "projectPath": "/home/alice/src/codex",
+        "status": {
+            "branch": "main",
+            "headSha": "fedcba9876543210",
+            "upstream": "origin/main",
+            "ahead": 0,
+            "behind": 0,
+            "originUrl": "https://github.com/openai/codex.git",
+            "stagedFileCount": 0,
+            "unstagedFileCount": 0,
+            "untrackedFileCount": 0,
+            "conflictedFileCount": 0,
+        },
+    });
+    let round_trip = serde_json::from_value::<GitCloneResponse>(response.clone())
+        .and_then(serde_json::to_value)
+        .expect("git clone response should round trip");
+    assert_eq!(round_trip, response);
+}
+
+#[test]
 fn marketplace_upgrade_params_serialization_uses_optional_marketplace_name() {
     assert_eq!(
         serde_json::to_value(MarketplaceUpgradeParams {

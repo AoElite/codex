@@ -376,7 +376,7 @@ impl MessageProcessor {
             log_db.clone(),
             state_db.clone(),
         );
-        let git_processor = GitRequestProcessor::new();
+        let git_processor = GitRequestProcessor::new(Arc::clone(&environment_manager_for_requests));
         let initialize_processor = InitializeRequestProcessor::new(
             outgoing.clone(),
             analytics_events_client.clone(),
@@ -1396,6 +1396,8 @@ impl MessageProcessor {
             ClientRequest::GitDiffToRemote { params, .. } => {
                 self.git_processor.git_diff_to_remote(params).await
             }
+            ClientRequest::GitStatus { params, .. } => self.git_processor.git_status(params).await,
+            ClientRequest::GitClone { params, .. } => self.git_processor.git_clone(params).await,
             ClientRequest::FuzzyFileSearch { params, .. } => self
                 .search_processor
                 .fuzzy_file_search(params)

@@ -206,6 +206,16 @@ Example with notification opt-out:
 - `fs/watch` — subscribe this connection to filesystem change notifications for an absolute file or directory path and caller-provided `watchId`; returns the canonicalized `path`.
 - `fs/unwatch` — stop sending notifications for a prior `fs/watch`; returns `{}`.
 - `fs/changed` — notification emitted when watched paths change, including the `watchId` and `changedPaths`.
+- `git/status` — experimental; read branch, HEAD, upstream, ahead/behind, origin, and staged,
+  unstaged, untracked, and conflict counts for a repository. Optional `environmentId` selects the
+  executor that owns `cwd`; omission remains host-local, while an unknown explicit id is an error.
+  Non-repository directories return `status: null`. Successful results are briefly cached and
+  identical concurrent requests are coalesced.
+- `git/clone` — experimental; clone an HTTPS or SSH remote, or GitHub `owner/repo` shorthand, into
+  a new derived child of `destinationParent`. Optional `environmentId` selects the owning
+  executor. The response includes the environment-native project path and its initial Git status.
+  Local/file remotes, embedded HTTPS credentials, existing destinations, and unsafe repository
+  names are rejected.
 - `model/list` — list available models (set `includeHidden: true` to include entries with `hidden: true`), with model-advertised string reasoning effort options in the catalog's intended progression order, `additionalSpeedTiers`, `serviceTiers`, optional `defaultServiceTier`, optional legacy `upgrade` model ids, optional `upgradeInfo` metadata (`model`, `upgradeCopy`, `modelLink`, `migrationMarkdown`), and optional `availabilityNux` metadata. Clients should preserve the `supportedReasoningEfforts` array order rather than deriving order from the effort names.
 - `modelProvider/capabilities/read` — read provider-level capabilities for the currently configured model provider.
 - `experimentalFeature/list` — list feature flags with stage metadata (`beta`, `underDevelopment`, `stable`, etc.), enabled/default-enabled state, and cursor pagination. Pass `threadId` when showing feature state for an existing loaded thread so `enabled` is computed from that thread's refreshed config, including project-local config for the thread's cwd; if omitted, the server uses its default config resolution context. For non-beta flags, `displayName`/`description`/`announcement` are `null`.
@@ -333,6 +343,22 @@ Paginated threads keep the same resume contract as legacy threads. A default res
 Only one app-server process can hold a paginated thread open for writing at a time. If another process already owns the thread, `thread/resume`, `thread/archive`, and `thread/delete` fail with JSON-RPC error `-32600`. Archive and deletion also fail if another process owns any spawned descendant. Read-only requests remain available without resuming the thread.
 
 Experimental clients that want the live resume subscription plus a turns page in one round trip can pass `initialTurnsPage`. It accepts the same `limit`, `sortDirection`, and `itemsView` controls as `thread/turns/list`; omitted controls use its defaults. The response includes `initialTurnsPage` with `nextCursor` and `backwardsCursor` for follow-up pagination.
+
+Desktop clients should keep initial rendering independent from executor latency. Load the initial
+sidebar with `thread/list` using `useStateDbOnly: true`, `limit: 25`, recency sorting, and fetch more
+only on demand. Open a chat with `thread/resume` using `excludeTurns: true` and
+`initialTurnsPage: { limit: 20, sortDirection: "desc", itemsView: "full" }`; request older pages
+only as the user scrolls. New desktop threads may select paginated history, while clients that omit
+that setting keep the full-history compatibility behavior.
+
+Render a cached thread shell immediately and refresh `git/status` separately. Debounce Git
+refreshes by 250 ms on project/chat opening and after known file, commit, push, checkout, or pull
+request actions; do not poll continuously. Ignore late responses after project switches. During a
+transient executor error, retain the last successful Git state and mark it stale rather than hiding
+controls. Display the branch name, or a shortened `headSha` while detached, with
+`unstagedFileCount`. Show Commit when changes exist but disable it for unresolved conflicts; show
+Push for a named branch with an origin; and show Pull Request for a named branch whose origin is
+GitHub.
 
 By default, resume uses the latest persisted `model` and `reasoningEffort` values associated with the thread. Supplying any of `model`, `modelProvider`, `config.model`, or `config.model_reasoning_effort` disables that persisted fallback and uses the explicit overrides plus normal config resolution instead.
 
