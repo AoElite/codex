@@ -3068,6 +3068,63 @@ async fn install_plugin_updates_config_with_relative_path_and_plugin_key() {
 }
 
 #[tokio::test]
+async fn install_plugin_can_separate_config_and_storage_homes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config_home = tmp.path().join("config-home");
+    let storage_home = tmp.path().join("storage-home");
+    let repo_root = tmp.path().join("repo");
+    fs::create_dir_all(&config_home).unwrap();
+    fs::create_dir_all(repo_root.join(".git")).unwrap();
+    fs::create_dir_all(repo_root.join(".agents/plugins")).unwrap();
+    write_plugin(&repo_root, "sample-plugin", "sample-plugin");
+    fs::write(
+        repo_root.join(".agents/plugins/marketplace.json"),
+        r#"{
+  "name": "debug",
+  "plugins": [
+    {
+      "name": "sample-plugin",
+      "source": {
+        "source": "local",
+        "path": "./sample-plugin"
+      }
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    let result = PluginsManager::new_with_storage_home(
+        config_home.clone(),
+        storage_home.clone(),
+        Some(Product::Codex),
+        /*auth_mode*/ None,
+    )
+    .install_plugin(
+        &unrestricted_config_layer_stack(),
+        PluginInstallRequest {
+            plugin_name: "sample-plugin".to_string(),
+            marketplace_path: AbsolutePathBuf::try_from(
+                repo_root.join(".agents/plugins/marketplace.json"),
+            )
+            .unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        result.installed_path,
+        storage_home
+            .join("plugins/cache/debug/sample-plugin/local")
+            .abs(),
+    );
+    let config = fs::read_to_string(config_home.join(CONFIG_TOML_FILE)).unwrap();
+    assert!(config.contains(r#"[plugins."sample-plugin@debug"]"#));
+    assert!(!storage_home.join(CONFIG_TOML_FILE).exists());
+}
+
+#[tokio::test]
 async fn strict_install_requires_allowed_local_marketplace_to_be_added_first() {
     let codex_home = TempDir::new().expect("create Codex home");
     let marketplace_root = codex_home.path().join("company-marketplace");

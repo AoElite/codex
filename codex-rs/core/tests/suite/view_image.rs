@@ -581,7 +581,7 @@ async fn view_image_routes_to_selected_remote_environment() -> anyhow::Result<()
     let image_path_uri = remote_cwd_uri.join("remote.png")?;
     let png = png_bytes(/*width*/ 1, /*height*/ 1, [0, 255, 0, 255])?;
     test.fs()
-        .write_file(&image_path_uri, png, /*sandbox*/ None)
+        .write_file(&image_path_uri, png.clone(), /*sandbox*/ None)
         .await?;
     let absolute_image_path = image_path_uri.inferred_native_path_string();
     let remote_selection = TurnEnvironmentSelection {
@@ -634,6 +634,28 @@ async fn view_image_routes_to_selected_remote_environment() -> anyhow::Result<()
         Some(vec![local_selection, remote_selection]),
     )
     .await?;
+
+    let mut displayed_paths = Vec::new();
+    wait_for_event_with_timeout(
+        &test.codex,
+        |event| match event {
+            EventMsg::ItemCompleted(event) => {
+                if let codex_protocol::items::TurnItem::ImageView(item) = &event.item {
+                    displayed_paths.push(item.path.clone());
+                }
+                false
+            }
+            EventMsg::TurnComplete(_) => true,
+            _ => false,
+        },
+        VIEW_IMAGE_TURN_COMPLETE_TIMEOUT,
+    )
+    .await;
+    assert_eq!(displayed_paths.len(), 2);
+    for displayed_path in displayed_paths {
+        let displayed_path = displayed_path.to_abs_path()?;
+        assert_eq!(fs::read(displayed_path.as_path())?, png);
+    }
 
     let request = response_mock
         .last_request()

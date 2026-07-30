@@ -20,6 +20,7 @@ use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::ShellCommandHandler;
+use crate::tools::handlers::shell::shell_command::remote_exec_arguments;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::CoreToolRuntime;
 use crate::turn_diff_tracker::TurnDiffTracker;
@@ -239,6 +240,15 @@ fn shell_command_handler_rejects_login_when_disallowed() {
         err.to_string()
             .contains("login shell is disabled by config"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn remote_shell_command_preserves_hard_timeout_argument() {
+    assert_eq!(
+        remote_exec_arguments(r#"{"command":"sleep 10","timeout_ms":125}"#)
+            .expect("valid shell arguments"),
+        r#"{"cmd":"sleep 10","timeout_ms":125}"#,
     );
 }
 

@@ -118,7 +118,7 @@ pub fn build_command_execution_end_item(payload: &ExecCommandEndEvent) -> Thread
     }
 }
 
-pub(crate) fn command_actions_for_path_uri(
+pub fn command_actions_for_path_uri(
     parsed_cmd: &[ParsedCommand],
     cwd: &PathUri,
 ) -> Vec<CommandAction> {
@@ -210,10 +210,7 @@ pub fn build_item_from_guardian_event(
                     command: command.clone(),
                 }]
             } else {
-                parsed_cmd
-                    .into_iter()
-                    .map(|parsed| CommandAction::from_core_with_cwd(parsed, cwd))
-                    .collect()
+                command_actions_for_path_uri(&parsed_cmd, cwd)
             };
             Some(ThreadItem::CommandExecution {
                 id: id.clone(),

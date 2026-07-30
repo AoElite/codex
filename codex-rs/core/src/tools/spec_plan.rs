@@ -16,6 +16,7 @@ use crate::tools::handlers::CurrentTimeHandler;
 use crate::tools::handlers::DynamicToolHandler;
 use crate::tools::handlers::ExecCommandHandler;
 use crate::tools::handlers::ExecCommandHandlerOptions;
+use crate::tools::handlers::ExecCommandTimeoutSemantics;
 use crate::tools::handlers::GetContextRemainingHandler;
 use crate::tools::handlers::ListAvailablePluginsToInstallHandler;
 use crate::tools::handlers::ListMcpResourceTemplatesHandler;
@@ -683,6 +684,7 @@ fn add_core_tool_sources(context: &CoreToolPlanContext<'_>, registry: &mut ToolR
                     turn_context,
                     context.environments,
                 ),
+                timeout_semantics: ExecCommandTimeoutSemantics::Yield,
             }));
             registry.add(WriteStdinHandler);
             registry.add(ViewImageHandler::new(ViewImageToolOptions {
@@ -744,6 +746,7 @@ fn add_shell_tools(context: &CoreToolPlanContext<'_>, registry: &mut ToolRegistr
                     turn_context,
                     context.environments,
                 ),
+                timeout_semantics: ExecCommandTimeoutSemantics::Yield,
             }));
             registry.add(WriteStdinHandler);
 

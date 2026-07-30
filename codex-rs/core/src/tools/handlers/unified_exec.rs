@@ -22,6 +22,7 @@ mod write_stdin;
 
 pub use exec_command::ExecCommandHandler;
 pub(crate) use exec_command::ExecCommandHandlerOptions;
+pub(crate) use exec_command::ExecCommandTimeoutSemantics;
 pub use write_stdin::WriteStdinHandler;
 
 #[derive(Debug, Deserialize)]
@@ -35,6 +36,8 @@ pub(crate) struct ExecCommandArgs {
     tty: bool,
     #[serde(default = "default_exec_yield_time_ms")]
     yield_time_ms: u64,
+    #[serde(default, alias = "timeout")]
+    timeout_ms: Option<u64>,
     #[serde(default)]
     max_output_tokens: Option<usize>,
     #[serde(default)]

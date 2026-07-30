@@ -70,7 +70,10 @@ impl AppServerSession {
                 path,
                 |request_id, path| ClientRequest::FsReadFile {
                     request_id,
-                    params: FsReadFileParams { path },
+                    params: FsReadFileParams {
+                        environment_id: None,
+                        path: path.into(),
+                    },
                 },
                 json!({ "path": path.as_str() }),
             )

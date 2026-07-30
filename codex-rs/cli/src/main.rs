@@ -56,6 +56,7 @@ mod remote_control_cmd;
 #[cfg(target_os = "windows")]
 mod sandbox_setup;
 mod state_db_recovery;
+mod wsl_desktop_proxy;
 #[cfg(not(windows))]
 mod wsl_paths;
 
@@ -963,6 +964,26 @@ fn stage_str(stage: Stage) -> &'static str {
     }
 }
 
+struct WslDesktopDaemonReuseInputs<'a> {
+    strict_config: bool,
+    root_config_overrides: &'a CliConfigOverrides,
+    code_mode_host: &'a codex_app_server::AppServerCodeModeHostArgs,
+    auth: &'a codex_app_server::AppServerWebsocketAuthArgs,
+    remote_control: bool,
+    remote_control_disabled: bool,
+    analytics_default_enabled: bool,
+}
+
+fn can_reuse_wsl_desktop_daemon(inputs: WslDesktopDaemonReuseInputs<'_>) -> bool {
+    !inputs.strict_config
+        && inputs.root_config_overrides.raw_overrides.is_empty()
+        && *inputs.code_mode_host == codex_app_server::AppServerCodeModeHostArgs::default()
+        && *inputs.auth == codex_app_server::AppServerWebsocketAuthArgs::default()
+        && !inputs.remote_control
+        && !inputs.remote_control_disabled
+        && !inputs.analytics_default_enabled
+}
+
 fn main() -> anyhow::Result<()> {
     let remote_control_disabled = codex_app_server::take_remote_control_disabled_env();
     arg0_dispatch_or_else(move |arg0_paths: Arg0DispatchPaths| async move {
@@ -1132,6 +1153,26 @@ async fn cli_main(
                     } else {
                         listen
                     };
+                    let can_reuse_wsl_desktop_daemon =
+                        can_reuse_wsl_desktop_daemon(WslDesktopDaemonReuseInputs {
+                            strict_config,
+                            root_config_overrides: &root_config_overrides,
+                            code_mode_host: &code_mode_host,
+                            auth: &auth,
+                            remote_control,
+                            remote_control_disabled,
+                            analytics_default_enabled,
+                        });
+                    // A reused daemon cannot adopt per-launch app-server configuration.
+                    if can_reuse_wsl_desktop_daemon
+                        && let Some(socket_path) =
+                            wsl_desktop_proxy::candidate_from_environment(&transport)
+                        && wsl_desktop_proxy::socket_has_current_app_server(socket_path.as_path())
+                            .await
+                    {
+                        codex_stdio_to_uds::run(socket_path.as_path()).await?;
+                        return Ok(());
+                    }
                     let auth = auth.try_into_settings()?;
                     let runtime_options = codex_app_server::AppServerRuntimeOptions {
                         code_mode_host_transport: code_mode_host.into(),
@@ -3596,6 +3637,17 @@ mod tests {
         let app_server =
             app_server_from_args(["codex", "app-server", "--analytics-default-enabled"].as_ref());
         assert!(app_server.analytics_default_enabled);
+        assert!(!can_reuse_wsl_desktop_daemon(WslDesktopDaemonReuseInputs {
+            strict_config: false,
+            root_config_overrides: &CliConfigOverrides {
+                raw_overrides: Vec::new(),
+            },
+            code_mode_host: &app_server.code_mode_host,
+            auth: &app_server.auth,
+            remote_control: app_server.remote_control,
+            remote_control_disabled: false,
+            analytics_default_enabled: app_server.analytics_default_enabled,
+        },));
     }
 
     #[test]

@@ -28,6 +28,7 @@ use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::WarningEvent;
+use codex_utils_path_uri::PathUri;
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -819,10 +820,10 @@ impl NetworkApprovalService {
                     .environments
                     .turn_environments()
                     .find(|environment| environment.environment_id == environment_id)
-                    .and_then(|environment| environment.cwd().to_abs_path().ok())
+                    .map(|environment| environment.cwd().clone())
                     .unwrap_or_else(|| {
                         #[allow(deprecated)]
-                        turn_context.cwd.clone()
+                        PathUri::from_abs_path(&turn_context.cwd)
                     })
             };
             let approval_call_id = format!("{guardian_approval_id}#{}", Uuid::new_v4());

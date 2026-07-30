@@ -7,6 +7,7 @@ use crate::exec::ExecExpiration;
 use crate::sandboxing::ExecRequest;
 use crate::session::session::Session;
 use crate::session::tests::make_session_and_context;
+use crate::session::tests::make_session_with_config;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::unified_exec::WriteStdinRequest;
@@ -36,6 +37,7 @@ use tokio::sync::Notify;
 use tokio::sync::watch;
 use tokio::time::Duration;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 async fn test_session_and_turn() -> (Arc<Session>, Arc<TurnContext>) {
     let (session, turn) = make_session_and_context().await;
@@ -512,6 +514,145 @@ async fn unified_exec_timeouts() -> anyhow::Result<()> {
         "subsequent poll should retrieve output"
     );
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unified_exec_completion_timeout_terminates_the_process() -> anyhow::Result<()> {
+    skip_if_sandbox!(Ok(()));
+
+    let session = make_session_with_config(|config| {
+        config
+            .set_legacy_sandbox_policy(codex_protocol::protocol::SandboxPolicy::DangerFullAccess)
+            .expect("danger-full-access should be allowed for this test");
+    })
+    .await?;
+    let turn = Arc::new(session.new_default_turn().await);
+    let manager = &session.services.unified_exec_manager;
+    let process_id = manager.allocate_process_id().await;
+    let context = UnifiedExecContext::new(
+        Arc::clone(&session),
+        Arc::clone(&turn),
+        "hard-timeout-call".to_string(),
+    );
+    #[allow(deprecated)]
+    let cwd: PathUri = turn.cwd.clone().into();
+    let output = manager
+        .exec_command(
+            ExecCommandRequest {
+                command: vec!["bash".to_string(), "-lc".to_string(), "sleep 5".to_string()],
+                shell_type: crate::shell::ShellType::Bash,
+                hook_command: "sleep 5".to_string(),
+                process_id,
+                execution_mode: ExecCommandExecutionMode::ToCompletion { timeout_ms: 100 },
+                yield_time_ms: 10_000,
+                max_output_tokens: None,
+                cwd: cwd.clone(),
+                sandbox_cwd: cwd,
+                turn_environment: turn
+                    .environments
+                    .primary()
+                    .cloned()
+                    .expect("primary environment"),
+                shell_mode: codex_tools::UnifiedExecShellMode::Direct,
+                network: None,
+                tty: false,
+                sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
+                additional_permissions: None,
+                additional_permissions_preapproved: false,
+                justification: None,
+                prefix_rule: None,
+                cancellation_token: CancellationToken::new(),
+            },
+            &context,
+        )
+        .await?;
+
+    assert_eq!(output.process_id, None);
+    assert_eq!(output.exit_code, Some(124));
+    assert!(
+        output
+            .truncated_output(DEFAULT_MAX_OUTPUT_TOKENS)
+            .contains("command timed out after 100 milliseconds")
+    );
+    assert!(manager.list_processes().await.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unified_exec_completion_cancellation_terminates_the_process() -> anyhow::Result<()> {
+    skip_if_sandbox!(Ok(()));
+
+    let session = make_session_with_config(|config| {
+        config
+            .set_legacy_sandbox_policy(codex_protocol::protocol::SandboxPolicy::DangerFullAccess)
+            .expect("danger-full-access should be allowed for this test");
+    })
+    .await?;
+    let turn = Arc::new(session.new_default_turn().await);
+    let manager = &session.services.unified_exec_manager;
+    let marker_dir = tempfile::tempdir()?;
+    let marker_path = marker_dir.path().join("cancelled-command-finished");
+    let process_id = manager.allocate_process_id().await;
+    let context = UnifiedExecContext::new(
+        Arc::clone(&session),
+        Arc::clone(&turn),
+        "cancelled-completion-call".to_string(),
+    );
+    let cancellation_token = CancellationToken::new();
+    let cancellation_for_task = cancellation_token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancellation_for_task.cancel();
+    });
+    #[allow(deprecated)]
+    let cwd: PathUri = turn.cwd.clone().into();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        manager.exec_command(
+            ExecCommandRequest {
+                command: vec![
+                    "bash".to_string(),
+                    "-lc".to_string(),
+                    format!("sleep 1; touch {}", marker_path.display()),
+                ],
+                shell_type: crate::shell::ShellType::Bash,
+                hook_command: "sleep then create a marker".to_string(),
+                process_id,
+                execution_mode: ExecCommandExecutionMode::ToCompletion { timeout_ms: 30_000 },
+                yield_time_ms: 10_000,
+                max_output_tokens: None,
+                cwd: cwd.clone(),
+                sandbox_cwd: cwd,
+                turn_environment: turn
+                    .environments
+                    .primary()
+                    .cloned()
+                    .expect("primary environment"),
+                shell_mode: codex_tools::UnifiedExecShellMode::Direct,
+                network: None,
+                tty: false,
+                sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
+                additional_permissions: None,
+                additional_permissions_preapproved: false,
+                justification: None,
+                prefix_rule: None,
+                cancellation_token,
+            },
+            &context,
+        ),
+    )
+    .await;
+
+    assert!(result.is_ok(), "cancellation should terminate promptly");
+    assert!(manager.list_processes().await.is_empty());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !marker_path.exists(),
+        "cancellation must terminate the child before it can finish"
+    );
     Ok(())
 }
 

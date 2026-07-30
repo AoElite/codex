@@ -8,6 +8,7 @@ use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::openai_models::InputModality;
 use codex_utils_image::data_url_from_bytes;
+use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 
 use crate::function_tool::FunctionCallError;
@@ -22,6 +23,8 @@ use crate::tools::handlers::view_image_spec::ViewImageToolOptions;
 use crate::tools::handlers::view_image_spec::create_view_image_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+
+const MAX_CACHED_VIEW_IMAGES: usize = 64;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 
@@ -186,9 +189,19 @@ impl ViewImageHandler {
         // The history insertion path owns image decoding and resizing.
         let image_url = data_url_from_bytes("application/octet-stream", &file_bytes);
 
+        let display_path = if turn_environment.environment.is_remote() {
+            cache_image_for_display(&turn.config.codex_home, &path_uri, &file_bytes)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, path = %path_uri, "failed to cache remote image for display");
+                    path_uri.clone()
+                })
+        } else {
+            path_uri.clone()
+        };
         let item = TurnItem::ImageView(ImageViewItem {
             id: call_id,
-            path: path_uri,
+            path: display_path,
         });
         session.emit_turn_item_started(turn.as_ref(), &item).await;
         session.emit_turn_item_completed(turn.as_ref(), item).await;
@@ -198,6 +211,69 @@ impl ViewImageHandler {
             image_detail,
         }))
     }
+}
+
+async fn cache_image_for_display(
+    codex_home: &codex_utils_absolute_path::AbsolutePathBuf,
+    source_path: &PathUri,
+    bytes: &[u8],
+) -> std::io::Result<PathUri> {
+    let cache_root = codex_home.join("tmp").join("view_image");
+    tokio::fs::create_dir_all(cache_root.as_path()).await?;
+    let suffix = source_path
+        .basename()
+        .and_then(|name| {
+            let (_, extension) = name.rsplit_once('.')?;
+            (!extension.is_empty()
+                && extension.len() <= 10
+                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+            .then(|| format!(".{extension}"))
+        })
+        .unwrap_or_else(|| ".img".to_string());
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let display_path = cache_root.join(format!(
+        "{created_at:039}-{}{}",
+        uuid::Uuid::new_v4(),
+        suffix
+    ));
+    tokio::fs::write(display_path.as_path(), bytes).await?;
+
+    let mut cached_paths = Vec::new();
+    match tokio::fs::read_dir(cache_root.as_path()).await {
+        Ok(mut entries) => {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if entry
+                    .file_type()
+                    .await
+                    .is_ok_and(|file_type| file_type.is_file())
+                {
+                    cached_paths.push(entry.path());
+                }
+            }
+            cached_paths.sort_unstable();
+            let remove_count = cached_paths.len().saturating_sub(MAX_CACHED_VIEW_IMAGES);
+            for stale_path in cached_paths.into_iter().take(remove_count) {
+                if let Err(error) = tokio::fs::remove_file(&stale_path).await {
+                    tracing::warn!(
+                        %error,
+                        path = %stale_path.display(),
+                        "failed to prune cached remote image"
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %cache_root.display(),
+                "failed to inspect remote image cache"
+            );
+        }
+    }
+    Ok(PathUri::from_abs_path(&display_path))
 }
 
 impl CoreToolRuntime for ViewImageHandler {}
@@ -303,6 +379,50 @@ mod tests {
                 "image_url": "data:image/png;base64,AAA",
                 "detail": "high",
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_image_display_copy_is_host_readable() {
+        let codex_home = tempfile::tempdir().expect("create Codex home");
+        let codex_home = codex_home.abs();
+        let source_path =
+            PathUri::parse("file:///home/alice/project/screenshot.png").expect("source path");
+        let bytes = b"image bytes";
+
+        let display_path = cache_image_for_display(&codex_home, &source_path, bytes)
+            .await
+            .expect("cache display image");
+        let display_path = display_path.to_abs_path().expect("host display path");
+
+        assert_eq!(
+            std::fs::read(display_path.as_path()).expect("read display image"),
+            bytes,
+        );
+        assert_eq!(
+            display_path.extension().and_then(std::ffi::OsStr::to_str),
+            Some("png"),
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_image_display_cache_is_bounded() {
+        let codex_home = tempfile::tempdir().expect("create Codex home");
+        let codex_home = codex_home.abs();
+        let source_path =
+            PathUri::parse("file:///home/alice/project/screenshot.png").expect("source path");
+
+        for index in 0..=MAX_CACHED_VIEW_IMAGES {
+            cache_image_for_display(&codex_home, &source_path, &[index as u8])
+                .await
+                .expect("cache display image");
+        }
+
+        assert_eq!(
+            std::fs::read_dir(codex_home.join("tmp/view_image"))
+                .expect("read display cache")
+                .count(),
+            MAX_CACHED_VIEW_IMAGES,
         );
     }
 

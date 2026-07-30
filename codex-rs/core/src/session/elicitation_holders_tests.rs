@@ -9,6 +9,7 @@ use codex_protocol::request_permissions::RequestPermissionsArgs;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputResponse;
+use codex_utils_path_uri::PathUri;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -34,8 +35,11 @@ async fn command_approval_holds_an_elicitation_until_response() {
     let (session, turn_context, events) = make_session_and_context_with_rx().await;
     *session.active_turn.lock().await = Some(ActiveTurn::default());
     let mut pause_state = session.subscribe_elicitation_pause_state();
-    #[allow(deprecated)]
-    let cwd = turn_context.cwd.clone();
+    #[cfg(windows)]
+    let cwd = PathUri::parse("file:///home/openai/project").expect("valid foreign cwd");
+    #[cfg(not(windows))]
+    let cwd = PathUri::parse("file:///C:/Users/openai/project").expect("valid foreign cwd");
+    let expected_cwd = cwd.clone();
     let plugin_attribution = PluginCommandAttribution {
         plugin_id: PluginId::parse("sample@openai-curated").expect("valid plugin id"),
         normalized_relative_path: "scripts/run.py".to_string(),
@@ -52,7 +56,7 @@ async fn command_approval_holds_an_elicitation_until_response() {
                     /*approval_id*/ None,
                     /*environment_id*/ None,
                     vec!["echo".to_string()],
-                    cwd,
+                    cwd.clone(),
                     /*reason*/ None,
                     /*network_approval_context*/ None,
                     /*proposed_execpolicy_amendment*/ None,
@@ -68,6 +72,7 @@ async fn command_approval_holds_an_elicitation_until_response() {
     let codex_protocol::protocol::EventMsg::ExecApprovalRequest(event) = event.msg else {
         panic!("expected command approval event");
     };
+    assert_eq!(event.cwd, expected_cwd);
     assert_eq!(event.plugin_id.as_deref(), Some("sample@openai-curated"));
     assert_eq!(event.script_path.as_deref(), Some("scripts/run.py"));
     wait_until_held(&mut pause_state).await;

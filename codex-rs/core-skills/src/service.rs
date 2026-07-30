@@ -166,6 +166,7 @@ impl SkillsService {
             self.extra_roots(),
         )
         .await;
+        self.use_native_system_skills_root(&mut roots);
         if !input.bundled_skills_enabled {
             roots.retain(|root| root.scope != SkillScope::System);
         }
@@ -194,6 +195,7 @@ impl SkillsService {
             self.extra_roots(),
         )
         .await;
+        self.use_native_system_skills_root(&mut roots);
         if !bundled_skills_enabled_from_stack(&input.config_layer_stack) {
             roots.retain(|root| root.scope != SkillScope::System);
         }
@@ -229,6 +231,20 @@ impl SkillsService {
             crate::filter_skill_load_outcome_for_product(outcome, self.restriction_product);
         let disabled_paths = resolve_disabled_skill_paths(&outcome.skills, skill_config_rules);
         finalize_skill_outcome(outcome, disabled_paths)
+    }
+
+    /// Returns the host-local directory where bundled system skills are installed.
+    pub fn system_skills_root(&self) -> AbsolutePathBuf {
+        codex_skills::system_cache_root_dir(&self.codex_home)
+    }
+
+    fn use_native_system_skills_root(&self, roots: &mut [SkillRoot]) {
+        let system_skills_root = self.system_skills_root();
+        for root in roots {
+            if root.scope == SkillScope::System {
+                root.path = system_skills_root.clone();
+            }
+        }
     }
 
     pub fn clear_cache(&self) {

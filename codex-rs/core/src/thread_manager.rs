@@ -85,8 +85,11 @@ use codex_thread_store::UpdateThreadMetadataParams;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use sha1::Digest;
+use sha1::Sha1;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -346,6 +349,73 @@ pub fn thread_store_from_config(
     }
 }
 
+fn capability_storage_home(codex_home: &AbsolutePathBuf) -> AbsolutePathBuf {
+    let native_home = codex_utils_path::is_wsl().then(dirs::home_dir).flatten();
+    let storage_home = select_capability_storage_home(
+        codex_home,
+        capability_storage_home_for(codex_home, native_home.as_deref()),
+    );
+    if storage_home != *codex_home
+        && let Err(error) = std::fs::create_dir_all(storage_home.as_path())
+    {
+        warn!(
+            %error,
+            path = %storage_home.display(),
+            "failed to create native WSL capability storage; using configured CODEX_HOME"
+        );
+        return codex_home.clone();
+    }
+    storage_home
+}
+
+fn select_capability_storage_home(
+    configured_home: &AbsolutePathBuf,
+    native_storage_home: AbsolutePathBuf,
+) -> AbsolutePathBuf {
+    if native_storage_home != *configured_home && capability_storage_exists(configured_home) {
+        configured_home.clone()
+    } else {
+        native_storage_home
+    }
+}
+
+fn capability_storage_exists(home: &AbsolutePathBuf) -> bool {
+    home.join("plugins").try_exists().unwrap_or(false)
+        || codex_skills::system_cache_root_dir(home)
+            .try_exists()
+            .unwrap_or(false)
+}
+
+fn capability_storage_home_for(
+    codex_home: &AbsolutePathBuf,
+    wsl_native_home: Option<&Path>,
+) -> AbsolutePathBuf {
+    let is_windows_mount = |path: &Path| {
+        path.strip_prefix("/mnt")
+            .ok()
+            .and_then(|path| path.components().next())
+            .is_some_and(|component| {
+                let component = component.as_os_str().as_encoded_bytes();
+                component.len() == 1 && component[0].is_ascii_alphabetic()
+            })
+    };
+    let Some(wsl_native_home) =
+        wsl_native_home.filter(|home| is_windows_mount(codex_home) && !is_windows_mount(home))
+    else {
+        return codex_home.clone();
+    };
+    let mut hasher = Sha1::new();
+    hasher.update(codex_home.as_os_str().as_encoded_bytes());
+    let profile_id = format!("{:x}", hasher.finalize());
+    AbsolutePathBuf::from_absolute_path_checked(
+        wsl_native_home
+            .join(".codex")
+            .join("capabilities")
+            .join(profile_id),
+    )
+    .unwrap_or_else(|_| codex_home.clone())
+}
+
 /// Construct the default SQLite-backed agent graph store when local state is available.
 pub fn local_agent_graph_store_from_state_db(
     state_db: Option<&StateDbHandle>,
@@ -374,10 +444,12 @@ impl ThreadManager {
         external_time_provider: Option<Arc<dyn TimeProvider>>,
     ) -> Self {
         let codex_home = config.codex_home.clone();
+        let capability_storage_home = capability_storage_home(&codex_home);
         let restriction_product = session_source.restriction_product();
         let (thread_created_tx, _) = broadcast::channel(THREAD_CREATED_CHANNEL_CAPACITY);
-        let plugins_manager = Arc::new(PluginsManager::new_with_options(
+        let plugins_manager = Arc::new(PluginsManager::new_with_storage_home(
             codex_home.to_path_buf(),
+            capability_storage_home.to_path_buf(),
             restriction_product,
             auth_manager.get_api_auth_mode(),
         ));
@@ -387,7 +459,7 @@ impl ThreadManager {
             codex_apps_tools_cache,
         ));
         let skills_service = Arc::new(SkillsService::new_with_restriction_product(
-            codex_home,
+            capability_storage_home,
             config.bundled_skills_enabled(),
             restriction_product,
         ));

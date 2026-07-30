@@ -15,6 +15,10 @@ use crate::shell::Shell;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
+use crate::tools::handlers::ExecCommandHandler;
+use crate::tools::handlers::ExecCommandHandlerOptions;
+use crate::tools::handlers::ExecCommandTimeoutSemantics;
+use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::parse_arguments_with_base_path;
 use crate::tools::handlers::resolve_workdir_base_path;
 use crate::tools::handlers::rewrite_function_string_argument;
@@ -37,6 +41,24 @@ use super::shell_command_payload_command;
 enum ShellCommandBackend {
     Classic,
     ZshFork,
+}
+
+pub(super) fn remote_exec_arguments(arguments: &str) -> Result<String, FunctionCallError> {
+    let mut arguments: serde_json::Value = parse_arguments(arguments)?;
+    let arguments = arguments.as_object_mut().ok_or_else(|| {
+        FunctionCallError::RespondToModel(
+            "shell_command arguments must be a JSON object".to_string(),
+        )
+    })?;
+    let command = arguments.remove("command").ok_or_else(|| {
+        FunctionCallError::RespondToModel("shell_command requires a `command` argument".to_string())
+    })?;
+    arguments.insert("cmd".to_string(), command);
+    serde_json::to_string(&arguments).map_err(|err| {
+        FunctionCallError::RespondToModel(format!(
+            "failed to serialize shell_command arguments: {err}"
+        ))
+    })
 }
 
 pub struct ShellCommandHandler {
@@ -161,12 +183,35 @@ impl ToolExecutor<ToolInvocation> for ShellCommandHandler {
 impl ShellCommandHandler {
     async fn handle_call(
         &self,
-        invocation: ToolInvocation,
+        mut invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
+        let Some(turn_environment) = invocation.step_context.environments.primary().cloned() else {
+            return Err(FunctionCallError::RespondToModel(
+                "shell is unavailable in this session".to_string(),
+            ));
+        };
+        if turn_environment.environment.is_remote() {
+            let ToolPayload::Function { arguments } = &invocation.payload else {
+                return Err(FunctionCallError::RespondToModel(
+                    "unsupported payload for shell_command handler: shell_command".to_string(),
+                ));
+            };
+            invocation.payload = ToolPayload::Function {
+                arguments: remote_exec_arguments(arguments)?,
+            };
+            let handler = ExecCommandHandler::new(ExecCommandHandlerOptions {
+                allow_login_shell: self.options.allow_login_shell,
+                exec_permission_approvals_enabled: self.options.exec_permission_approvals_enabled,
+                include_environment_id: false,
+                include_shell_parameter: false,
+                timeout_semantics: ExecCommandTimeoutSemantics::Hard,
+            });
+            return handler.handle(invocation).await;
+        }
+
         let ToolInvocation {
             session,
             turn,
-            step_context,
             cancellation_token,
             tracker,
             call_id,
@@ -179,12 +224,6 @@ impl ShellCommandHandler {
             return Err(FunctionCallError::RespondToModel(format!(
                 "unsupported payload for shell_command handler: {tool_name}"
             )));
-        };
-
-        let Some(turn_environment) = step_context.environments.primary().cloned() else {
-            return Err(FunctionCallError::RespondToModel(
-                "shell is unavailable in this session".to_string(),
-            ));
         };
 
         let environment_cwd = turn_environment.cwd().to_abs_path().map_err(|err| {

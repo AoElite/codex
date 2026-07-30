@@ -373,7 +373,7 @@ async fn handle_exec_approval_uses_call_id_for_guardian_review_and_approval_id_f
                     environment_id: Some("remote".to_string()),
                     started_at_ms: 0,
                     command: vec!["rm".to_string(), "-rf".to_string(), "tmp".to_string()],
-                    cwd: test_path_buf("/tmp").abs(),
+                    cwd: test_path_buf("/tmp").abs().into(),
                     reason: Some("unsafe subcommand".to_string()),
                     network_approval_context: None,
                     proposed_execpolicy_amendment: None,
@@ -404,7 +404,7 @@ async fn handle_exec_approval_uses_call_id_for_guardian_review_and_approval_id_f
     let expected_action = GuardianAssessmentAction::Command {
         source: GuardianCommandSource::Shell,
         command: "rm -rf tmp".to_string(),
-        cwd: test_path_buf("/tmp").abs(),
+        cwd: test_path_buf("/tmp").abs().into(),
     };
     assert!(!assessment_event.id.is_empty());
     assert_eq!(

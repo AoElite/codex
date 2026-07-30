@@ -57,6 +57,22 @@ impl FsRequestProcessor {
             .ok_or_else(|| internal_error("local filesystem is not configured"))
     }
 
+    fn file_system_for_id(
+        &self,
+        environment_id: Option<&str>,
+    ) -> Result<Arc<dyn ExecutorFileSystem>, JSONRPCErrorError> {
+        match environment_id {
+            Some(environment_id) => self
+                .environment_manager
+                .get_environment(environment_id)
+                .map(|environment| environment.get_filesystem())
+                .ok_or_else(|| {
+                    invalid_request(format!("environment `{environment_id}` is not configured"))
+                }),
+            None => self.file_system(),
+        }
+    }
+
     pub(crate) async fn connection_closed(&self, connection_id: ConnectionId) {
         self.fs_watch_manager.connection_closed(connection_id).await;
     }
@@ -65,9 +81,11 @@ impl FsRequestProcessor {
         &self,
         params: FsReadFileParams,
     ) -> Result<FsReadFileResponse, JSONRPCErrorError> {
-        let path = PathUri::from_abs_path(&params.path);
+        let path = params.path.to_inferred_path_uri().ok_or_else(|| {
+            invalid_request("Invalid request: AbsolutePathBuf deserialized without a base path")
+        })?;
         let bytes = self
-            .file_system()?
+            .file_system_for_id(params.environment_id.as_deref())?
             .read_file(&path, /*sandbox*/ None)
             .await
             .map_err(map_fs_error)?;

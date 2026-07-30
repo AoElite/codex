@@ -35,6 +35,7 @@ use codex_utils_path_uri::PathUri;
 use rand::Rng;
 use rand::rng;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::sandboxing::SandboxPermissions;
 use crate::session::session::Session;
@@ -94,6 +95,7 @@ pub(crate) struct ExecCommandRequest {
     pub shell_type: ShellType,
     pub hook_command: String,
     pub process_id: i32,
+    pub execution_mode: ExecCommandExecutionMode,
     pub yield_time_ms: u64,
     pub max_output_tokens: Option<usize>,
     pub cwd: PathUri,
@@ -107,6 +109,13 @@ pub(crate) struct ExecCommandRequest {
     pub additional_permissions_preapproved: bool,
     pub justification: Option<String>,
     pub prefix_rule: Option<Vec<String>>,
+    pub cancellation_token: CancellationToken,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExecCommandExecutionMode {
+    Yield,
+    ToCompletion { timeout_ms: u64 },
 }
 
 #[derive(Debug)]

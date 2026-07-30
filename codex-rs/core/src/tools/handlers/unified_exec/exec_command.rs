@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::exec::DEFAULT_EXEC_COMMAND_TIMEOUT_MS;
 use crate::function_tool::FunctionCallError;
 use crate::maybe_emit_implicit_skill_invocation;
 use crate::tools::context::ExecCommandToolOutput;
@@ -21,6 +22,7 @@ use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
 use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
+use crate::unified_exec::ExecCommandExecutionMode;
 use crate::unified_exec::ExecCommandRequest;
 use crate::unified_exec::UnifiedExecContext;
 use crate::unified_exec::UnifiedExecError;
@@ -52,6 +54,13 @@ pub(crate) struct ExecCommandHandlerOptions {
     pub(crate) exec_permission_approvals_enabled: bool,
     pub(crate) include_environment_id: bool,
     pub(crate) include_shell_parameter: bool,
+    pub(crate) timeout_semantics: ExecCommandTimeoutSemantics,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExecCommandTimeoutSemantics {
+    Yield,
+    Hard,
 }
 
 pub struct ExecCommandHandler {
@@ -66,6 +75,7 @@ impl Default for ExecCommandHandler {
                 exec_permission_approvals_enabled: false,
                 include_environment_id: false,
                 include_shell_parameter: true,
+                timeout_semantics: ExecCommandTimeoutSemantics::Yield,
             },
         }
     }
@@ -111,6 +121,7 @@ impl ExecCommandHandler {
             session,
             turn,
             step_context,
+            cancellation_token,
             tracker,
             call_id,
             payload,
@@ -168,6 +179,7 @@ impl ExecCommandHandler {
         // TODO(anp): Remove this parsing split once sandboxing supports foreign paths.
         let native_cwd = match cwd.to_abs_path() {
             Ok(cwd) if cwd_uses_native_convention => Some(cwd),
+            _ if environment.is_remote() => None,
             _ if sandbox == SandboxType::None => None,
             Err(err) => return Err(FunctionCallError::RespondToModel(err.to_string())),
             Ok(_) => {
@@ -189,6 +201,11 @@ impl ExecCommandHandler {
                 parse_arguments(&arguments)?
             }
         };
+        if native_cwd.is_none() && args.additional_permissions.is_some() {
+            return Err(FunctionCallError::RespondToModel(
+                "additional permissions are not supported for a foreign cwd".to_string(),
+            ));
+        }
         let hook_command = args.cmd.clone();
         // TODO(anp) wire PathUri through implicit skills instead of skipping on foreign paths
         if let Some(native_cwd) = native_cwd.as_ref() {
@@ -243,6 +260,7 @@ impl ExecCommandHandler {
         let ExecCommandArgs {
             tty,
             yield_time_ms,
+            timeout_ms,
             max_output_tokens,
             sandbox_permissions,
             additional_permissions,
@@ -250,6 +268,12 @@ impl ExecCommandHandler {
             prefix_rule,
             ..
         } = args;
+        let execution_mode = match self.options.timeout_semantics {
+            ExecCommandTimeoutSemantics::Yield => ExecCommandExecutionMode::Yield,
+            ExecCommandTimeoutSemantics::Hard => ExecCommandExecutionMode::ToCompletion {
+                timeout_ms: timeout_ms.unwrap_or(DEFAULT_EXEC_COMMAND_TIMEOUT_MS),
+            },
+        };
 
         let exec_permission_approvals_enabled =
             session.features().enabled(Feature::ExecPermissionApprovals);
@@ -348,6 +372,7 @@ impl ExecCommandHandler {
                     shell_type,
                     hook_command: hook_command.clone(),
                     process_id,
+                    execution_mode,
                     yield_time_ms,
                     max_output_tokens,
                     cwd,
@@ -362,6 +387,7 @@ impl ExecCommandHandler {
                         .permissions_preapproved,
                     justification,
                     prefix_rule,
+                    cancellation_token,
                 },
                 &context,
             )

@@ -1,4 +1,5 @@
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::LegacyAppPathString;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -9,8 +10,13 @@ use ts_rs::TS;
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct FsReadFileParams {
+    /// Execution/filesystem environment to read from. Omission preserves host-local behavior.
+    #[ts(optional = nullable)]
+    pub environment_id: Option<String>,
     /// Absolute path to read.
-    pub path: AbsolutePathBuf,
+    #[schemars(with = "AbsolutePathBuf")]
+    #[ts(as = "AbsolutePathBuf")]
+    pub path: LegacyAppPathString,
 }
 
 /// Base64-encoded file contents returned by `fs/readFile`.

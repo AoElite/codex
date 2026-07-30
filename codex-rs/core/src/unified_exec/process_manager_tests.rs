@@ -382,6 +382,7 @@ async fn failed_initial_end_for_unstored_process_uses_fallback_output() {
         shell_type: crate::shell::ShellType::Sh,
         hook_command: "echo before".to_string(),
         process_id: 123,
+        execution_mode: crate::unified_exec::ExecCommandExecutionMode::Yield,
         yield_time_ms: 1000,
         max_output_tokens: None,
         #[allow(deprecated)]
@@ -401,6 +402,7 @@ async fn failed_initial_end_for_unstored_process_uses_fallback_output() {
         additional_permissions_preapproved: false,
         justification: None,
         prefix_rule: None,
+        cancellation_token: CancellationToken::new(),
     };
 
     let transcript = Arc::new(tokio::sync::Mutex::new(HeadTailBuffer::default()));

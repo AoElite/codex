@@ -1253,6 +1253,13 @@
     "FsReadFileParams": {
       "description": "Read a file from the host filesystem.",
       "properties": {
+        "environmentId": {
+          "description": "Execution/filesystem environment to read from. Omission preserves host-local behavior.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
           "allOf": [
             {

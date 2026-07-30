@@ -623,6 +623,35 @@ async fn skills_for_config_excludes_bundled_skills_when_disabled_in_config() {
 }
 
 #[tokio::test]
+async fn system_skills_use_the_service_storage_home_instead_of_the_config_home() {
+    let config_home = tempfile::tempdir().expect("config home");
+    let storage_home = tempfile::tempdir().expect("storage home");
+    let cwd = tempfile::tempdir().expect("cwd");
+    let config_layer_stack = config_stack(&config_home, "");
+    let skills_service = SkillsService::new(
+        storage_home.path().abs(),
+        /*bundled_skills_enabled*/ true,
+    );
+    let input = SkillsLoadInput::new(
+        cwd.path().abs(),
+        Vec::new(),
+        config_layer_stack,
+        /*bundled_skills_enabled*/ true,
+    );
+
+    let roots = skills_service
+        .skill_roots_for_config(&input, /*fs*/ None)
+        .await;
+    let system_roots = roots
+        .into_iter()
+        .filter(|root| root.scope == SkillScope::System)
+        .map(|root| root.path)
+        .collect::<Vec<_>>();
+
+    assert_eq!(system_roots, vec![skills_service.system_skills_root()]);
+}
+
+#[tokio::test]
 async fn skills_for_cwd_uses_cached_result_until_force_reload() {
     let codex_home = tempfile::tempdir().expect("tempdir");
     let cwd = tempfile::tempdir().expect("tempdir");

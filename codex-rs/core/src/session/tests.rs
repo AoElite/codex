@@ -5869,7 +5869,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     (session, turn_context)
 }
 
-async fn make_session_with_config(
+pub(crate) async fn make_session_with_config(
     mutator: impl FnOnce(&mut Config),
 ) -> anyhow::Result<Arc<Session>> {
     let (session, _rx_event) = make_session_with_config_and_rx(mutator).await?;
@@ -10725,6 +10725,71 @@ async fn steer_input_returns_active_turn_id() {
 
     assert_eq!(turn_id, tc.sub_id);
     assert!(sess.input_queue.has_pending_input(&sess.active_turn).await);
+}
+
+#[tokio::test]
+async fn steer_input_releases_active_turn_lock_during_remote_image_read() -> anyhow::Result<()> {
+    let (sess, mut turn_context) = make_session_and_context().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let exec_server_url = format!("ws://{}", listener.local_addr()?);
+    let stalled_server = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.expect("accept exec-server client");
+        std::future::pending::<()>().await;
+    });
+    let local_environment = turn_context
+        .environments
+        .primary()
+        .expect("primary environment")
+        .clone();
+    turn_context.environments.environments[0] = TurnEnvironmentState::Ready(TurnEnvironment::new(
+        "remote".to_string(),
+        Arc::new(codex_exec_server::Environment::create_for_tests(Some(
+            exec_server_url,
+        ))?),
+        PathUri::parse("file:///workspace")?,
+        Vec::new(),
+        local_environment.shell,
+    ));
+    let turn_context = Arc::new(turn_context);
+    let sess = Arc::new(sess);
+    sess.spawn_task(
+        Arc::clone(&turn_context),
+        Vec::new(),
+        NeverEndingTask {
+            kind: TaskKind::Regular,
+            listen_to_cancellation_token: true,
+        },
+    )
+    .await;
+    let steering_session = Arc::clone(&sess);
+    let turn_id = turn_context.sub_id.clone();
+    let steer_task = tokio::spawn(async move {
+        steering_session
+            .steer_input(
+                vec![UserInput::LocalImage {
+                    path: PathBuf::from("/workspace/image.png"),
+                    detail: None,
+                }],
+                /*additional_context*/ Default::default(),
+                Some(&turn_id),
+                /*client_user_message_id*/ None,
+                /*responsesapi_client_metadata*/ None,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), sess.active_turn.lock())
+            .await
+            .is_ok(),
+        "remote image I/O must not hold the active turn lock"
+    );
+
+    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    steer_task.abort();
+    stalled_server.abort();
+    Ok(())
 }
 
 #[tokio::test]

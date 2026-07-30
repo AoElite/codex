@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::codex_thread::BackgroundTerminalInfo;
+use crate::exec::EXEC_TIMEOUT_EXIT_CODE;
 use crate::exec_env::CODEX_PERMISSION_PROFILE_ENV_VAR;
 use crate::exec_env::CODEX_THREAD_ID_ENV_VAR;
 use crate::exec_env::create_env;
@@ -35,6 +36,7 @@ use crate::tools::runtimes::unified_exec::UnifiedExecRuntime;
 use crate::tools::sandboxing::SandboxAttempt;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
+use crate::unified_exec::ExecCommandExecutionMode;
 use crate::unified_exec::ExecCommandRequest;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
 use crate::unified_exec::MAX_YIELD_TIME_MS;
@@ -473,7 +475,9 @@ impl UnifiedExecProcessManager {
         // Persist live sessions before the initial yield wait so interrupting the
         // turn cannot drop the last Arc and terminate the background process.
         let process_started_alive = !process.has_exited() && process.exit_code().is_none();
-        let _initial_exec_command_guard = if process_started_alive {
+        let process_stored =
+            process_started_alive && request.execution_mode == ExecCommandExecutionMode::Yield;
+        let _initial_exec_command_guard = if process_stored {
             let initial_exec_command_active = Arc::new(AtomicBool::new(true));
             self.store_process(
                 Arc::clone(&process),
@@ -498,7 +502,10 @@ impl UnifiedExecProcessManager {
             None
         };
 
-        let yield_time_ms = clamp_yield_time(request.yield_time_ms);
+        let wait_time_ms = match request.execution_mode {
+            ExecCommandExecutionMode::Yield => clamp_yield_time(request.yield_time_ms),
+            ExecCommandExecutionMode::ToCompletion { timeout_ms } => timeout_ms,
+        };
         // For the initial exec_command call, we both stream output to events
         // (via start_streaming_output above) and collect a snapshot here for
         // the tool response body.
@@ -509,25 +516,82 @@ impl UnifiedExecProcessManager {
             output_closed_notify,
             cancellation_token,
         } = process.output_handles();
-        let deadline = start + Duration::from_millis(yield_time_ms);
-        let collected_output = Self::collect_output_until_deadline(
-            &output_buffer,
-            &output_notify,
-            &output_closed,
-            &output_closed_notify,
-            &cancellation_token,
-            Some(context.session.subscribe_elicitation_pause_state()),
-            deadline,
-        )
-        .await;
+        let deadline = start + Duration::from_millis(wait_time_ms);
+        let (collected_output, cancelled) = match request.execution_mode {
+            ExecCommandExecutionMode::Yield => (
+                Self::collect_output_until_deadline(
+                    &output_buffer,
+                    &output_notify,
+                    &output_closed,
+                    &output_closed_notify,
+                    &cancellation_token,
+                    Some(context.session.subscribe_elicitation_pause_state()),
+                    deadline,
+                )
+                .await,
+                false,
+            ),
+            ExecCommandExecutionMode::ToCompletion { .. } => {
+                let collect_output = Self::collect_output_until_deadline(
+                    &output_buffer,
+                    &output_notify,
+                    &output_closed,
+                    &output_closed_notify,
+                    &cancellation_token,
+                    Some(context.session.subscribe_elicitation_pause_state()),
+                    deadline,
+                );
+                tokio::pin!(collect_output);
+                tokio::select! {
+                    output = &mut collect_output => (output, false),
+                    _ = request.cancellation_token.cancelled() => {
+                        if let Err(err) = process.terminate_confirmed().await {
+                            self.release_process_id(request.process_id).await;
+                            return Err(err);
+                        }
+                        let output = Self::collect_output_until_deadline(
+                            &output_buffer,
+                            &output_notify,
+                            &output_closed,
+                            &output_closed_notify,
+                            &cancellation_token,
+                            /*pause_state*/ None,
+                            Instant::now() + Duration::from_millis(50),
+                        )
+                        .await;
+                        (output, true)
+                    }
+                }
+            }
+        };
         let wall_time = Instant::now().saturating_duration_since(start);
+        let timed_out = matches!(
+            request.execution_mode,
+            ExecCommandExecutionMode::ToCompletion { .. }
+        ) && !cancelled
+            && !process.has_exited()
+            && process.exit_code().is_none();
+        if timed_out && let Err(err) = process.terminate_confirmed().await {
+            self.release_process_id(request.process_id).await;
+            return Err(err);
+        }
 
         let original_token_count = usize::try_from(approx_tokens_from_byte_count(
             collected_output.total_bytes(),
         ))
         .unwrap_or(usize::MAX);
         let output_omitted_bytes = NonZeroUsize::new(collected_output.omitted_bytes());
-        let collected = collected_output.to_bytes_with_omission_marker();
+        let mut collected = collected_output.to_bytes_with_omission_marker();
+        if timed_out {
+            let timeout_ms = match request.execution_mode {
+                ExecCommandExecutionMode::ToCompletion { timeout_ms } => timeout_ms,
+                ExecCommandExecutionMode::Yield => unreachable!(),
+            };
+            let mut timeout_output =
+                format!("command timed out after {timeout_ms} milliseconds\n").into_bytes();
+            timeout_output.extend_from_slice(&collected);
+            collected = timeout_output;
+        }
         let text = String::from_utf8_lossy(&collected).to_string();
         let chunk_id = generate_chunk_id();
         if deferred_network_approval
@@ -540,7 +604,7 @@ impl UnifiedExecProcessManager {
             )
             .await;
             emit_failed_initial_exec_end_if_unstored(
-                process_started_alive,
+                process_stored,
                 context,
                 &request,
                 cwd.clone(),
@@ -561,7 +625,7 @@ impl UnifiedExecProcessManager {
             )
             .await;
             emit_failed_initial_exec_end_if_unstored(
-                process_started_alive,
+                process_stored,
                 context,
                 &request,
                 cwd.clone(),
@@ -579,7 +643,7 @@ impl UnifiedExecProcessManager {
             return Err(UnifiedExecError::process_failed(message));
         }
         let process_id = request.process_id;
-        let (response_process_id, exit_code) = if process_started_alive {
+        let (response_process_id, exit_code) = if process_stored {
             match self.refresh_process_state(process_id).await {
                 ProcessStatus::Alive {
                     exit_code,
@@ -621,7 +685,7 @@ impl UnifiedExecProcessManager {
             .await;
             if let Err(message) = finish_result {
                 emit_failed_initial_exec_end_if_unstored(
-                    process_started_alive,
+                    process_stored,
                     context,
                     &request,
                     cwd.clone(),
@@ -635,7 +699,9 @@ impl UnifiedExecProcessManager {
                 self.release_process_id(request.process_id).await;
                 return Err(fail_process_with_message(process.as_ref(), message));
             }
-            let exit_code = process.exit_code();
+            let exit_code = timed_out
+                .then_some(EXEC_TIMEOUT_EXIT_CODE)
+                .or_else(|| process.exit_code());
             let exit = exit_code.unwrap_or(-1);
             emit_exec_end_for_unified_exec(
                 Arc::clone(&context.session),

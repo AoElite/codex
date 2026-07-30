@@ -70,9 +70,10 @@ fn plugin_attribution_for_guardian_request(
 ) -> Option<PluginCommandAttribution> {
     match request {
         GuardianApprovalRequest::Shell { command, cwd, .. }
-        | GuardianApprovalRequest::ExecCommand { command, cwd, .. } => {
-            turn.plugin_attribution_for_command(command, cwd)
-        }
+        | GuardianApprovalRequest::ExecCommand { command, cwd, .. } => cwd
+            .to_abs_path()
+            .ok()
+            .and_then(|cwd| turn.plugin_attribution_for_command(command, &cwd)),
         #[cfg(unix)]
         GuardianApprovalRequest::Execve {
             program, argv, cwd, ..
@@ -84,7 +85,9 @@ fn plugin_attribution_for_guardian_request(
                     .chain(argv.iter().skip(1).cloned())
                     .collect()
             };
-            turn.plugin_attribution_for_command(&command, cwd)
+            cwd.to_abs_path()
+                .ok()
+                .and_then(|cwd| turn.plugin_attribution_for_command(&command, &cwd))
         }
         _ => None,
     }

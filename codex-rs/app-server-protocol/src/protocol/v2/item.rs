@@ -619,7 +619,9 @@ pub enum GuardianApprovalReviewAction {
     Command {
         source: GuardianCommandSource,
         command: String,
-        cwd: AbsolutePathBuf,
+        #[schemars(with = "AbsolutePathBuf")]
+        #[ts(as = "AbsolutePathBuf")]
+        cwd: LegacyAppPathString,
     },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -627,7 +629,9 @@ pub enum GuardianApprovalReviewAction {
         source: GuardianCommandSource,
         program: String,
         argv: Vec<String>,
-        cwd: AbsolutePathBuf,
+        #[schemars(with = "AbsolutePathBuf")]
+        #[ts(as = "AbsolutePathBuf")]
+        cwd: LegacyAppPathString,
     },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -670,7 +674,7 @@ impl From<CoreGuardianAssessmentAction> for GuardianApprovalReviewAction {
             } => Self::Command {
                 source: source.into(),
                 command,
-                cwd,
+                cwd: cwd.into(),
             },
             CoreGuardianAssessmentAction::Execve {
                 source,
@@ -681,7 +685,7 @@ impl From<CoreGuardianAssessmentAction> for GuardianApprovalReviewAction {
                 source: source.into(),
                 program,
                 argv,
-                cwd,
+                cwd: cwd.into(),
             },
             CoreGuardianAssessmentAction::ApplyPatch { cwd, files } => {
                 Self::ApplyPatch { cwd, files }
@@ -733,7 +737,7 @@ impl TryFrom<GuardianApprovalReviewAction> for CoreGuardianAssessmentAction {
             } => Self::Command {
                 source: source.into(),
                 command,
-                cwd,
+                cwd: cwd.try_into().map_err(io::Error::other)?,
             },
             GuardianApprovalReviewAction::Execve {
                 source,
@@ -744,7 +748,7 @@ impl TryFrom<GuardianApprovalReviewAction> for CoreGuardianAssessmentAction {
                 source: source.into(),
                 program,
                 argv,
-                cwd,
+                cwd: cwd.try_into().map_err(io::Error::other)?,
             },
             GuardianApprovalReviewAction::ApplyPatch { cwd, files } => {
                 Self::ApplyPatch { cwd, files }

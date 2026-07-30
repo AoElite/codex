@@ -58,7 +58,6 @@ use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing::error;
 
 // Allow 5s for Guardian cleanup and 5s for controller processing after review.
 const REMOTE_NETWORK_POLICY_DECISION_MARGIN: Duration = Duration::from_secs(10);
@@ -188,16 +187,8 @@ impl Approvable<UnifiedExecRequest> for UnifiedExecRuntime<'_> {
             .retry_reason
             .clone()
             .or_else(|| req.justification.clone());
+        let cwd = req.cwd.clone();
         Box::pin(async move {
-            let native_cwd = match req.cwd.to_abs_path() {
-                Ok(c) => c,
-                Err(e) => {
-                    // TODO(anp) make sandboxing work for foreign OSes, in the meantime this should
-                    // be impossible for single-OS app-servers
-                    error!(cwd = %req.cwd, ?e, "got non-native path in start_approval_async");
-                    return ReviewDecision::Abort;
-                }
-            };
             with_cached_approval(&session.services, "unified_exec", keys, || async move {
                 let available_decisions = None;
                 session
@@ -207,7 +198,7 @@ impl Approvable<UnifiedExecRequest> for UnifiedExecRuntime<'_> {
                         /*approval_id*/ None,
                         environment_id,
                         command,
-                        native_cwd,
+                        cwd,
                         reason,
                         ctx.network_approval_context.clone(),
                         req.exec_approval_requirement
@@ -290,7 +281,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, UnifiedExecProcess> for UnifiedExecRunt
                 call_id: ctx.call_id.clone(),
                 tool_name: flat_tool_name(&ctx.tool_name).into_owned(),
                 command: req.command.clone(),
-                cwd: req.cwd.to_abs_path().ok()?,
+                cwd: req.cwd.clone(),
                 sandbox_permissions: req.sandbox_permissions,
                 additional_permissions: req.additional_permissions.clone(),
                 justification: req.justification.clone(),
@@ -549,15 +540,39 @@ impl<'a> ToolRuntime<UnifiedExecRequest, UnifiedExecProcess> for UnifiedExecRunt
 mod tests {
     use super::*;
     use crate::exec::DEFAULT_EXEC_COMMAND_TIMEOUT_MS;
+    use crate::session::tests::make_session_and_context;
+    use crate::tools::sandboxing::ToolCtx;
     use crate::tools::sandboxing::ToolRuntime;
     use codex_exec_server::Environment;
     use codex_exec_server::LOCAL_ENVIRONMENT_ID;
+    use codex_network_proxy::ConfigReloader;
+    use codex_network_proxy::ConfigReloaderFuture;
+    use codex_network_proxy::ConfigState;
+    use codex_network_proxy::NetworkProxyConfig;
+    use codex_network_proxy::NetworkProxyConstraints;
+    use codex_network_proxy::NetworkProxyState;
     use codex_tools::ZshForkConfig;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use codex_utils_path_uri::PathUri;
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    struct StaticReloader;
+
+    impl ConfigReloader for StaticReloader {
+        fn source_label(&self) -> String {
+            "unified exec test config".to_string()
+        }
+
+        fn maybe_reload(&self) -> ConfigReloaderFuture<'_, Option<ConfigState>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn reload_now(&self) -> ConfigReloaderFuture<'_, ConfigState> {
+            Box::pin(async { Err(anyhow::anyhow!("reload is not supported in this test")) })
+        }
+    }
 
     fn test_turn_environment(cwd: PathUri) -> TurnEnvironment {
         TurnEnvironment::new(
@@ -608,6 +623,69 @@ mod tests {
         let other_key = runtime.approval_keys(&request);
 
         assert_ne!(original_key, other_key);
+    }
+
+    #[tokio::test]
+    async fn managed_network_trigger_preserves_foreign_cwd() {
+        let state = codex_network_proxy::build_config_state(
+            NetworkProxyConfig::default(),
+            NetworkProxyConstraints::default(),
+        )
+        .expect("build proxy config");
+        let network = NetworkProxy::builder()
+            .state(Arc::new(NetworkProxyState::with_reloader(
+                state,
+                Arc::new(StaticReloader),
+            )))
+            .managed_by_codex(/*managed_by_codex*/ false)
+            .http_addr("127.0.0.1:43128".parse().expect("valid HTTP address"))
+            .socks_addr("127.0.0.1:48081".parse().expect("valid SOCKS address"))
+            .build()
+            .await
+            .expect("build proxy");
+        let (session, turn) = make_session_and_context().await;
+        let manager = UnifiedExecProcessManager::default();
+        let runtime = UnifiedExecRuntime::new(&manager, UnifiedExecShellMode::Direct);
+        let mut request = test_request(
+            SandboxPermissions::UseDefault,
+            ExecApprovalRequirement::Skip {
+                bypass_sandbox: false,
+                proposed_execpolicy_amendment: None,
+            },
+        );
+        #[cfg(windows)]
+        let foreign_cwd =
+            PathUri::parse("file:///home/openai/project").expect("valid POSIX cwd URI");
+        #[cfg(not(windows))]
+        let foreign_cwd =
+            PathUri::parse("file:///C:/Users/openai/project").expect("valid Windows cwd URI");
+        request.cwd = foreign_cwd.clone();
+        request.turn_environment.environment_id = "remote".to_string();
+        request.network = Some(network);
+        let tool_ctx = ToolCtx {
+            session: Arc::new(session),
+            turn: Arc::new(turn),
+            call_id: "call-1".to_string(),
+            tool_name: codex_tools::ToolName::plain("exec_command"),
+        };
+
+        let spec = runtime
+            .network_approval_spec(&request, &tool_ctx)
+            .expect("managed network approval spec");
+
+        assert_eq!(
+            spec.trigger,
+            GuardianNetworkAccessTrigger {
+                call_id: "call-1".to_string(),
+                tool_name: "exec_command".to_string(),
+                command: request.command,
+                cwd: foreign_cwd,
+                sandbox_permissions: SandboxPermissions::UseDefault,
+                additional_permissions: None,
+                justification: None,
+                tty: Some(false),
+            }
+        );
     }
 
     #[tokio::test]

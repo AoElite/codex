@@ -425,6 +425,7 @@ impl From<PluginDetail> for PluginCapabilitySummary {
 }
 
 pub struct PluginsManager {
+    config_home: PathBuf,
     codex_home: PathBuf,
     store: PluginStore,
     featured_plugin_ids_cache: RwLock<Option<CachedFeaturedPluginIds>>,
@@ -516,6 +517,20 @@ impl PluginsManager {
         restriction_product: Option<Product>,
         auth_mode: Option<AuthMode>,
     ) -> Self {
+        Self::new_with_storage_home(
+            codex_home.clone(),
+            codex_home,
+            restriction_product,
+            auth_mode,
+        )
+    }
+
+    pub fn new_with_storage_home(
+        config_home: PathBuf,
+        storage_home: PathBuf,
+        restriction_product: Option<Product>,
+        auth_mode: Option<AuthMode>,
+    ) -> Self {
         // Product restrictions are enforced at marketplace admission time for a given CODEX_HOME:
         // listing, install, and curated refresh all consult this restriction context before new
         // plugins enter local config or cache. After admission, runtime plugin loading trusts the
@@ -524,8 +539,9 @@ impl PluginsManager {
         //
         // This assumes a single CODEX_HOME is only used by one product.
         Self {
-            codex_home: codex_home.clone(),
-            store: PluginStore::new(codex_home),
+            config_home,
+            codex_home: storage_home.clone(),
+            store: PluginStore::new(storage_home),
             featured_plugin_ids_cache: RwLock::new(None),
             recommended_plugins_cache: RwLock::new(HashMap::new()),
             recommended_plugins_refreshes: RwLock::new(HashMap::new()),
@@ -1638,7 +1654,7 @@ impl PluginsManager {
         .map_err(PluginInstallError::join)??;
 
         set_user_plugin_enabled(
-            &self.codex_home,
+            &self.config_home,
             result.plugin_id.as_key(),
             /*enabled*/ true,
         )
@@ -1705,7 +1721,7 @@ impl PluginsManager {
             .await
             .map_err(PluginUninstallError::join)??;
 
-        clear_user_plugin(&self.codex_home, plugin_id.as_key())
+        clear_user_plugin(&self.config_home, plugin_id.as_key())
             .await
             .map_err(anyhow::Error::from)?;
 

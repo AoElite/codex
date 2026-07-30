@@ -8,6 +8,10 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
  */
 export type FsReadFileParams = {
 /**
+ * Execution/filesystem environment to read from. Omission preserves host-local behavior.
+ */
+environmentId?: string | null,
+/**
  * Absolute path to read.
  */
 path: AbsolutePathBuf, };

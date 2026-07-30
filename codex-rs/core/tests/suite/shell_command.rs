@@ -1,19 +1,27 @@
 use std::time::Duration;
 
 use anyhow::Result;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::Op;
+use codex_protocol::user_input::UserInput;
 use core_test_support::assert_regex_match;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_response_created;
+use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::skip_if_host_windows;
 use core_test_support::skip_if_no_network;
+use core_test_support::skip_if_no_remote_env;
+use core_test_support::skip_if_wine_exec;
 use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::TestCodexHarness;
 use core_test_support::test_codex::test_codex;
+use core_test_support::wait_for_event;
 use serde_json::json;
+use std::sync::Arc;
 use test_case::test_case;
 
 #[cfg(windows)]
@@ -62,6 +70,13 @@ async fn shell_command_harness_with(
 ) -> Result<TestCodexHarness> {
     let builder = configure(test_codex());
     TestCodexHarness::with_builder(builder).await
+}
+
+async fn shell_command_harness_with_auto_env(
+    configure: impl FnOnce(TestCodexBuilder) -> TestCodexBuilder,
+) -> Result<TestCodexHarness> {
+    let builder = configure(test_codex());
+    TestCodexHarness::with_auto_env_builder(builder).await
 }
 
 async fn mount_shell_responses(
@@ -250,6 +265,117 @@ async fn shell_command_times_out_with_timeout_ms() -> anyhow::Result<()> {
     let expected_pattern = r"(?s)^Exit code: 124\nWall time: [0-9]+(?:\.[0-9]+)? seconds\nOutput:\ncommand timed out after [0-9]+ milliseconds\n?$";
     assert_regex_match(expected_pattern, &normalized_output);
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_shell_command_timeout_terminates_instead_of_yielding() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_no_remote_env!(Ok(()));
+
+    let harness =
+        shell_command_harness_with_auto_env(|builder| builder.with_model("gpt-5.4")).await?;
+    let shell_name = harness
+        .test()
+        .executor_environment()
+        .environment()
+        .info()
+        .await?
+        .shell
+        .name
+        .to_ascii_lowercase();
+    let command = if shell_name.contains("powershell") || shell_name.contains("pwsh") {
+        "Start-Sleep -Seconds 5"
+    } else if shell_name == "cmd" || shell_name.ends_with("cmd.exe") {
+        "ping -n 6 127.0.0.1 >NUL"
+    } else {
+        "sleep 5"
+    };
+    let call_id = "remote-shell-command-timeout";
+    mount_shell_responses_with_timeout(
+        &harness,
+        call_id,
+        command,
+        /*login*/ None,
+        Duration::from_millis(200),
+    )
+    .await;
+    harness.submit("run a long remote command").await?;
+
+    let output = harness.function_call_stdout(call_id).await;
+    assert!(output.contains("command timed out after 200 milliseconds"));
+    assert!(output.contains("Process exited with code 124"));
+    assert!(!output.contains("Process running with session ID"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_shell_command_interrupt_terminates_promptly() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_no_remote_env!(Ok(()));
+    skip_if_wine_exec!(Ok(()), "asserts a POSIX child-process side effect");
+
+    let harness =
+        shell_command_harness_with_auto_env(|builder| builder.with_model("gpt-5.4")).await?;
+    let marker_path = harness
+        .test()
+        .executor_environment()
+        .cwd()
+        .join("remote-shell-command-interrupt-marker");
+    let command = format!("sleep 1; touch {}", marker_path.display());
+    let arguments = serde_json::to_string(&json!({
+        "command": command,
+        "timeout_ms": 30_000,
+        "login": null,
+    }))?;
+    mount_sse_once(
+        harness.server(),
+        sse(vec![
+            ev_response_created("remote-shell-command-interrupt-response"),
+            ev_function_call(
+                "remote-shell-command-interrupt",
+                "shell_command",
+                &arguments,
+            ),
+            ev_completed("remote-shell-command-interrupt-response"),
+        ]),
+    )
+    .await;
+    let codex = Arc::clone(&harness.test().codex);
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "run a long remote command until interrupted".to_string(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: Default::default(),
+        })
+        .await?;
+    wait_for_event(&codex, |event| {
+        matches!(event, EventMsg::ExecCommandBegin(_))
+    })
+    .await;
+    codex.submit(Op::Interrupt).await?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&codex, |event| matches!(event, EventMsg::TurnAborted(_))),
+    )
+    .await
+    .expect("remote shell interrupt should abort the turn promptly");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let marker_uri = codex_utils_path_uri::PathUri::from_abs_path(&marker_path);
+    assert!(
+        harness
+            .test()
+            .fs()
+            .get_metadata(&marker_uri, /*sandbox*/ None)
+            .await
+            .is_err(),
+        "remote command must not finish after interruption"
+    );
     Ok(())
 }
 

@@ -6,6 +6,8 @@ use crate::protocol::FileChange;
 use crate::protocol::ReviewDecision;
 use crate::request_permissions::RequestPermissionProfile;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathUri;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -138,13 +140,25 @@ pub enum GuardianAssessmentAction {
     Command {
         source: GuardianCommandSource,
         command: String,
-        cwd: AbsolutePathBuf,
+        #[serde(
+            serialize_with = "serialize_path_uri_as_native_path",
+            deserialize_with = "deserialize_path_uri_from_native_path"
+        )]
+        #[schemars(with = "String")]
+        #[ts(type = "string")]
+        cwd: PathUri,
     },
     Execve {
         source: GuardianCommandSource,
         program: String,
         argv: Vec<String>,
-        cwd: AbsolutePathBuf,
+        #[serde(
+            serialize_with = "serialize_path_uri_as_native_path",
+            deserialize_with = "deserialize_path_uri_from_native_path"
+        )]
+        #[schemars(with = "String")]
+        #[ts(type = "string")]
+        cwd: PathUri,
     },
     ApplyPatch {
         cwd: AbsolutePathBuf,
@@ -260,7 +274,12 @@ pub struct ExecApprovalRequestEvent {
     /// The command to be executed.
     pub command: Vec<String>,
     /// The command's working directory.
-    pub cwd: AbsolutePathBuf,
+    #[serde(
+        serialize_with = "serialize_path_uri_as_native_path",
+        deserialize_with = "deserialize_path_uri_from_native_path"
+    )]
+    #[ts(type = "string")]
+    pub cwd: PathUri,
     /// Optional human-readable reason for the approval (e.g. retry without sandbox).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -288,6 +307,24 @@ pub struct ExecApprovalRequestEvent {
     #[ts(optional)]
     pub available_decisions: Option<Vec<ReviewDecision>>,
     pub parsed_cmd: Vec<ParsedCommand>,
+}
+
+fn serialize_path_uri_as_native_path<S>(path: &PathUri, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    path.inferred_native_path_string().serialize(serializer)
+}
+
+fn deserialize_path_uri_from_native_path<'de, D>(deserializer: D) -> Result<PathUri, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let path = LegacyAppPathString::deserialize(deserializer)?;
+    if let Ok(uri) = PathUri::parse(path.as_str()) {
+        return Ok(uri);
+    }
+    path.try_into().map_err(serde::de::Error::custom)
 }
 
 impl ExecApprovalRequestEvent {
@@ -438,7 +475,7 @@ mod tests {
             GuardianAssessmentAction::Command {
                 source: GuardianCommandSource::Shell,
                 command: "rm -rf /tmp/guardian".to_string(),
-                cwd: test_path_buf("/tmp").abs(),
+                cwd: test_path_buf("/tmp").abs().into(),
             }
         );
     }
@@ -471,8 +508,36 @@ mod tests {
                     "-f".to_string(),
                     "/tmp/file.sqlite".to_string(),
                 ],
-                cwd: test_path_buf("/tmp").abs(),
+                cwd: test_path_buf("/tmp").abs().into(),
             }
         );
+    }
+
+    #[test]
+    fn exec_approval_request_round_trips_foreign_cwd() {
+        #[cfg(windows)]
+        let foreign_cwd = "/home/openai/project";
+        #[cfg(not(windows))]
+        let foreign_cwd = r"C:\Users\openai\project";
+
+        let value = serde_json::json!({
+            "call_id": "call-1",
+            "started_at_ms": 123,
+            "command": ["git", "status"],
+            "cwd": foreign_cwd,
+            "reason": null,
+            "parsed_cmd": [],
+        });
+
+        let event: ExecApprovalRequestEvent =
+            serde_json::from_value(value).expect("foreign cwd should deserialize");
+        let serialized = serde_json::to_value(event).expect("approval request should serialize");
+
+        assert_eq!(
+            serialized.get("cwd").and_then(serde_json::Value::as_str),
+            Some(foreign_cwd)
+        );
+        serde_json::from_value::<ExecApprovalRequestEvent>(serialized)
+            .expect("serialized foreign cwd should deserialize again");
     }
 }

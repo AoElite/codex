@@ -106,6 +106,7 @@ const TINY_PNG_BYTES: &[u8] = &[
     122, 94, 171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
 const TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+const RESIZED_TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
 
 fn body_contains(req: &wiremock::Request, text: &str) -> bool {
     String::from_utf8(req.body.clone())
@@ -164,6 +165,108 @@ async fn run_local_image_turn(detail: Option<ImageDetail>) -> Result<Vec<Value>>
     .await??;
 
     received_response_input_images(&server).await
+}
+
+#[tokio::test]
+async fn local_image_is_read_from_the_selected_environment() -> Result<()> {
+    let responses = vec![
+        create_final_assistant_message_sse_response("Done")?,
+        create_final_assistant_message_sse_response("Done")?,
+    ];
+    let server = create_mock_responses_server_sequence_unchecked(responses).await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+
+    let image_uri = mcp.auto_env()?.selection().cwd.join("attached.png")?;
+    mcp.auto_env()?
+        .environment()
+        .get_filesystem()
+        .write_file(&image_uri, TINY_PNG_BYTES.to_vec(), /*sandbox*/ None)
+        .await?;
+    let ThreadStartResponse { thread, .. } = mcp
+        .start_thread(ThreadStartParams {
+            model: Some("mock-model".to_string()),
+            ..Default::default()
+        })
+        .await?;
+
+    mcp.request::<TurnStartResponse>(|request_id| ClientRequest::TurnStart {
+        request_id,
+        params: TurnStartParams {
+            thread_id: thread.id,
+            input: vec![V2UserInput::LocalImage {
+                path: image_uri.to_string().into(),
+                detail: None,
+            }],
+            ..Default::default()
+        },
+    })
+    .await?;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
+    assert_eq!(
+        received_response_user_content(&server).await?,
+        vec![
+            json!({
+                "type": "input_text",
+                "text": format!(
+                    "<image name=[Image #1] path=\"{}\">",
+                    image_uri
+                ),
+            }),
+            json!({
+                "type": "input_image",
+                "image_url": RESIZED_TINY_PNG_DATA_URL,
+                "detail": "high",
+            }),
+            json!({
+                "type": "input_text",
+                "text": "</image>",
+            })
+        ]
+    );
+    Ok(())
+}
+
+async fn received_response_user_content(server: &wiremock::MockServer) -> Result<Vec<Value>> {
+    let requests = server
+        .received_requests()
+        .await
+        .context("failed to fetch received requests")?;
+    let mut user_content = None;
+
+    for request in requests {
+        if !request.url.path().ends_with("/responses") {
+            continue;
+        }
+        let body = request
+            .body_json::<Value>()
+            .context("request body should be JSON")?;
+        let Some(input) = body.get("input").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in input {
+            if item.get("type").and_then(Value::as_str) == Some("message")
+                && item.get("role").and_then(Value::as_str) == Some("user")
+                && let Some(content) = item.get("content").and_then(Value::as_array)
+                && content
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("input_image"))
+            {
+                user_content = Some(content.clone());
+            }
+        }
+    }
+
+    user_content.context("no user message with image content")
 }
 
 async fn received_response_input_images(server: &wiremock::MockServer) -> Result<Vec<Value>> {
@@ -1964,11 +2067,6 @@ async fn turn_start_forwards_custom_local_image_detail() -> Result<()> {
 
 #[tokio::test]
 async fn turn_start_exec_approval_toggle_v2() -> Result<()> {
-    // TODO(anp): Remove after shell-command approval routing supports target-native Windows cwd.
-    skip_if_wine_exec!(
-        Ok(()),
-        "shell-command approval routing requires a host-native cwd under Wine-exec"
-    );
     skip_if_no_network!(Ok(()));
 
     let tmp = TempDir::new()?;
@@ -2147,11 +2245,6 @@ async fn run_turn_start_exec_approval_rejection_v2(
     expected_status: CommandExecutionStatus,
     expected_rejection: &str,
 ) -> Result<()> {
-    // TODO(anp): Remove after command approval routing accepts target-native Windows cwd.
-    skip_if_wine_exec!(
-        Ok(()),
-        "command approval routing rejects the selected Windows cwd on the Linux host"
-    );
     skip_if_no_network!(Ok(()));
 
     let tmp = TempDir::new()?;

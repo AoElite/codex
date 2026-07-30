@@ -2,6 +2,7 @@
 
 use anyhow::Context;
 use anyhow::Result;
+use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::create_mock_responses_server_sequence;
 use app_test_support::create_mock_responses_server_sequence_unchecked;
@@ -25,8 +26,10 @@ use codex_app_server_protocol::TurnSteerParams;
 use codex_app_server_protocol::TurnSteerResponse;
 use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
+use core_test_support::responses;
 use core_test_support::skip_if_remote;
 use serde_json::Value;
+use serde_json::json;
 use std::collections::HashMap;
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -35,6 +38,12 @@ use super::analytics::mount_analytics_capture;
 use super::analytics::wait_for_analytics_event;
 
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const TINY_PNG_BYTES: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
+    0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 96, 0, 2, 0, 0, 5, 0, 1,
+    122, 94, 171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const RESIZED_TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
 
 #[tokio::test]
 async fn turn_steer_requires_active_turn() -> Result<()> {
@@ -353,6 +362,135 @@ async fn turn_steer_returns_active_turn_id() -> Result<()> {
     )
     .await??;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_steer_materializes_an_image_from_the_selected_environment() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let server = responses::start_mock_server().await;
+    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let shell_name = mcp.auto_env()?.environment().info().await?.shell.name;
+    let sleep_command = if shell_name.contains("powershell") || shell_name.contains("pwsh") {
+        vec![
+            "Start-Sleep".to_string(),
+            "-Seconds".to_string(),
+            "1".to_string(),
+        ]
+    } else if shell_name.contains("cmd") {
+        vec![
+            "ping".to_string(),
+            "-n".to_string(),
+            "2".to_string(),
+            "127.0.0.1".to_string(),
+        ]
+    } else {
+        vec!["sleep".to_string(), "1".to_string()]
+    };
+    responses::mount_sse_sequence(
+        &server,
+        vec![
+            create_shell_command_sse_response(
+                sleep_command,
+                /*workdir*/ None,
+                Some(10_000),
+                "call_sleep",
+            )?,
+            app_test_support::create_final_assistant_message_sse_response("Done")?,
+        ],
+    )
+    .await;
+    let image_uri = mcp.auto_env()?.selection().cwd.join("steered.png")?;
+    mcp.auto_env()?
+        .environment()
+        .get_filesystem()
+        .write_file(&image_uri, TINY_PNG_BYTES.to_vec(), /*sandbox*/ None)
+        .await?;
+
+    let thread = mcp
+        .start_thread(ThreadStartParams {
+            model: Some("mock-model".to_string()),
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    let TurnStartResponse { turn } = mcp
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: TurnStartParams {
+                thread_id: thread.id.clone(),
+                input: vec![V2UserInput::Text {
+                    text: "wait".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        })
+        .await?;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/started"),
+    )
+    .await??;
+
+    let _: TurnSteerResponse = mcp
+        .request(|request_id| ClientRequest::TurnSteer {
+            request_id,
+            params: TurnSteerParams {
+                thread_id: thread.id,
+                expected_turn_id: turn.id,
+                input: vec![V2UserInput::LocalImage {
+                    path: image_uri.to_string().into(),
+                    detail: None,
+                }],
+                client_user_message_id: None,
+                responsesapi_client_metadata: None,
+                additional_context: None,
+            },
+        })
+        .await?;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
+    let requests = server
+        .received_requests()
+        .await
+        .context("read response requests")?;
+    let expected = vec![
+        json!({
+            "type": "input_text",
+            "text": format!("<image name=[Image #1] path=\"{image_uri}\">"),
+        }),
+        json!({
+            "type": "input_image",
+            "image_url": RESIZED_TINY_PNG_DATA_URL,
+            "detail": "high",
+        }),
+        json!({"type": "input_text", "text": "</image>"}),
+    ];
+    let found = requests.iter().any(|request| {
+        request
+            .body_json::<Value>()
+            .ok()
+            .and_then(|body| body.get("input").and_then(Value::as_array).cloned())
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("role").and_then(Value::as_str) == Some("user")
+                        && item.get("content").and_then(Value::as_array) == Some(&expected)
+                })
+            })
+    });
+    assert!(
+        found,
+        "steered image should reach the model with its source path"
+    );
     Ok(())
 }
 

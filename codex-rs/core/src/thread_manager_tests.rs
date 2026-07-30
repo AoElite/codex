@@ -39,6 +39,53 @@ use wiremock::MockServer;
 
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
+#[cfg(unix)]
+#[test]
+fn wsl_capability_storage_uses_the_native_linux_home_for_a_windows_mounted_codex_home() {
+    let mounted_codex_home = PathBuf::from("/mnt/c/Users/alice/.codex").abs();
+    let other_mounted_codex_home = PathBuf::from("/mnt/d/codex-profile").abs();
+    let native_home = PathBuf::from("/home/alice");
+    let storage_home =
+        capability_storage_home_for(&mounted_codex_home, Some(native_home.as_path()));
+    let other_storage_home =
+        capability_storage_home_for(&other_mounted_codex_home, Some(native_home.as_path()));
+
+    assert!(storage_home.starts_with(native_home.join(".codex/capabilities")));
+    assert!(other_storage_home.starts_with(native_home.join(".codex/capabilities")));
+    assert_ne!(storage_home, other_storage_home);
+    assert_eq!(
+        capability_storage_home_for(&mounted_codex_home, None),
+        mounted_codex_home,
+    );
+    let native_codex_home = native_home.join(".codex").abs();
+    assert_eq!(
+        capability_storage_home_for(&native_codex_home, Some(&native_home)),
+        native_codex_home,
+    );
+}
+
+#[test]
+fn existing_capability_store_falls_back_without_losing_installs() {
+    let temp = tempdir().expect("tempdir");
+    let configured_home = temp.path().join("configured").abs();
+    let native_storage_home = temp.path().join("native").abs();
+    std::fs::create_dir_all(configured_home.join("plugins/cache"))
+        .expect("create legacy plugin cache");
+    std::fs::create_dir_all(codex_skills::system_cache_root_dir(&native_storage_home))
+        .expect("create native system skills cache");
+
+    assert_eq!(
+        select_capability_storage_home(&configured_home, native_storage_home.clone()),
+        configured_home
+    );
+
+    std::fs::remove_dir_all(configured_home.join("plugins")).expect("remove legacy plugin cache");
+    assert_eq!(
+        select_capability_storage_home(&configured_home, native_storage_home.clone()),
+        native_storage_home
+    );
+}
+
 struct FakeAgentGraphStore {
     root_thread_id: ThreadId,
     descendant_thread_ids: Vec<ThreadId>,

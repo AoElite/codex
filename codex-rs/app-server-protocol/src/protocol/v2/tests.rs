@@ -1105,13 +1105,15 @@ fn fs_read_file_response_round_trips_base64_data() {
 #[test]
 fn fs_read_file_params_round_trip() {
     let params = FsReadFileParams {
-        path: absolute_path("tmp/example.txt"),
+        environment_id: None,
+        path: absolute_path("tmp/example.txt").into(),
     };
 
     let value = serde_json::to_value(&params).expect("serialize fs/readFile params");
     assert_eq!(
         value,
         json!({
+            "environmentId": null,
             "path": absolute_path_string("tmp/example.txt"),
         })
     );
@@ -2649,12 +2651,16 @@ fn automatic_approval_review_deserializes_aborted_status() {
 }
 
 #[test]
-fn guardian_approval_review_action_round_trips_command_shape() {
+fn guardian_approval_review_action_round_trips_foreign_command_cwd() {
+    #[cfg(windows)]
+    let foreign_cwd = "/home/openai/project";
+    #[cfg(not(windows))]
+    let foreign_cwd = r"C:\Users\openai\project";
     let value = json!({
         "type": "command",
         "source": "shell",
         "command": "rm -rf /tmp/example.sqlite",
-        "cwd": absolute_path_string("tmp"),
+        "cwd": foreign_cwd,
     });
     let action: GuardianApprovalReviewAction =
         serde_json::from_value(value.clone()).expect("guardian review action");
@@ -2664,7 +2670,7 @@ fn guardian_approval_review_action_round_trips_command_shape() {
         GuardianApprovalReviewAction::Command {
             source: GuardianCommandSource::Shell,
             command: "rm -rf /tmp/example.sqlite".to_string(),
-            cwd: absolute_path("tmp"),
+            cwd: LegacyAppPathString::from_string(foreign_cwd),
         }
     );
     assert_eq!(

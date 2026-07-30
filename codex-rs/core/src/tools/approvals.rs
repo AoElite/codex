@@ -56,7 +56,7 @@ impl ApprovalAction {
         Ok(match self {
             Self::Shell {
                 id,
-                environment_id,
+                environment_id: _,
                 command,
                 cwd,
                 sandbox_permissions,
@@ -65,14 +65,14 @@ impl ApprovalAction {
             } => crate::guardian::GuardianApprovalRequest::Shell {
                 id,
                 command,
-                cwd: guardian_cwd(&environment_id, cwd)?,
+                cwd,
                 sandbox_permissions,
                 additional_permissions,
                 justification,
             },
             Self::ExecCommand {
                 id,
-                environment_id,
+                environment_id: _,
                 command,
                 cwd,
                 sandbox_permissions,
@@ -82,7 +82,7 @@ impl ApprovalAction {
             } => crate::guardian::GuardianApprovalRequest::ExecCommand {
                 id,
                 command,
-                cwd: guardian_cwd(&environment_id, cwd)?,
+                cwd,
                 sandbox_permissions,
                 additional_permissions,
                 justification,

@@ -3,6 +3,7 @@
 use anyhow::Result;
 use codex_core::config::Constrained;
 use codex_core::sandboxing::SandboxPermissions;
+use codex_exec_server::REMOTE_ENVIRONMENT_ID;
 use codex_features::Feature;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::models::AdditionalPermissionProfile as PermissionProfile;
@@ -15,11 +16,13 @@ use codex_protocol::protocol::ExecApprovalRequestEvent;
 use codex_protocol::protocol::GranularApprovalConfig;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
+use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::PathUri;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call;
@@ -29,6 +32,7 @@ use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_no_network;
+use core_test_support::skip_if_no_remote_env;
 use core_test_support::skip_if_sandbox;
 use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::local_selections;
@@ -163,6 +167,55 @@ fn exec_command_event_with_missing_additional_permissions(
     });
     let args_str = serde_json::to_string(&args)?;
     Ok(ev_function_call(call_id, "exec_command", &args_str))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_exec_cwd_rejects_additional_permissions_before_execution() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_no_remote_env!(Ok(()));
+
+    let server = start_mock_server().await;
+    let mut builder = test_codex();
+    let test = builder.build_with_remote_and_local_env(&server).await?;
+    let remote_cwd = PathUri::from_abs_path(test.executor_environment().cwd());
+    let remote_selection = TurnEnvironmentSelection {
+        environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
+        cwd: remote_cwd.clone(),
+        workspace_roots: vec![remote_cwd],
+    };
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-foreign-permissions-1"),
+                exec_command_event_with_request_permissions(
+                    "exec-foreign-permissions",
+                    "printf 'must not run'",
+                    &json!({"network": {"enabled": true}}),
+                )?,
+                ev_completed("resp-foreign-permissions-1"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-foreign-permissions-2"),
+                ev_assistant_message("msg-foreign-permissions", "done"),
+                ev_completed("resp-foreign-permissions-2"),
+            ]),
+        ],
+    )
+    .await;
+
+    test.submit_turn_with_environments(
+        "do not widen remote permissions",
+        Some(vec![remote_selection]),
+    )
+    .await?;
+    wait_for_completion(&test).await;
+
+    let output = responses
+        .function_call_output_text("exec-foreign-permissions")
+        .expect("expected exec output");
+    assert!(output.contains("additional permissions are not supported for a foreign cwd"));
+    Ok(())
 }
 
 async fn submit_turn(

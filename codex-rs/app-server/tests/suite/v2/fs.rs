@@ -16,6 +16,7 @@ use codex_app_server_protocol::JSONRPCNotification;
 use codex_app_server_protocol::RequestId;
 use codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::LegacyAppPathString;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::path::PathBuf;
@@ -138,11 +139,75 @@ async fn fs_methods_return_error_when_local_environment_is_disabled() -> Result<
 
     let read_id = mcp
         .send_fs_read_file_request(codex_app_server_protocol::FsReadFileParams {
-            path: absolute_path(absolute_file),
+            environment_id: None,
+            path: absolute_path(absolute_file).into(),
         })
         .await?;
     expect_error_message(&mut mcp, read_id, "local filesystem is not configured").await?;
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fs_read_file_does_not_fall_back_for_unknown_environment() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let local_file = codex_home.path().join("local-only.txt");
+    std::fs::write(&local_file, "must not be returned")?;
+    let mut mcp = initialized_mcp(&codex_home).await?;
+
+    let request_id = mcp
+        .send_fs_read_file_request(codex_app_server_protocol::FsReadFileParams {
+            environment_id: Some("unknown-environment".to_string()),
+            path: absolute_path(local_file).into(),
+        })
+        .await?;
+
+    expect_error_message(
+        &mut mcp,
+        request_id,
+        "environment `unknown-environment` is not configured",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fs_read_file_routes_foreign_path_to_explicit_environment() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let auto_env = mcp.auto_env()?;
+    let file_uri = auto_env.selection().cwd.join("remote-image.png")?;
+    auto_env
+        .environment()
+        .get_filesystem()
+        .write_file(&file_uri, b"remote image".to_vec(), /*sandbox*/ None)
+        .await?;
+
+    let request_id = mcp
+        .send_fs_read_file_request(codex_app_server_protocol::FsReadFileParams {
+            environment_id: Some(auto_env.selection().environment_id.clone()),
+            path: LegacyAppPathString::from_path_uri(
+                &file_uri,
+                file_uri.infer_path_convention().expect("path convention"),
+            )?,
+        })
+        .await?;
+    let response: FsReadFileResponse = to_response(
+        timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_response_message(RequestId::Integer(request_id)),
+        )
+        .await??,
+    )?;
+
+    assert_eq!(
+        response,
+        FsReadFileResponse {
+            data_base64: STANDARD.encode("remote image"),
+        }
+    );
     Ok(())
 }
 
@@ -225,7 +290,8 @@ async fn fs_methods_cover_current_fs_utils_surface() -> Result<()> {
 
     let read_request_id = mcp
         .send_fs_read_file_request(codex_app_server_protocol::FsReadFileParams {
-            path: absolute_path(nested_file.clone()),
+            environment_id: None,
+            path: absolute_path(nested_file.clone()).into(),
         })
         .await?;
     let read_response: FsReadFileResponse = to_response(
@@ -348,7 +414,8 @@ async fn fs_write_file_accepts_base64_bytes() -> Result<()> {
 
     let read_request_id = mcp
         .send_fs_read_file_request(codex_app_server_protocol::FsReadFileParams {
-            path: absolute_path(file_path),
+            environment_id: None,
+            path: absolute_path(file_path).into(),
         })
         .await?;
     let read_response: FsReadFileResponse = to_response(
